@@ -1,0 +1,45 @@
+---
+# PREFLIGHT: skip hosts whose SSH port does not answer, so a dead device costs
+# ~3 s here instead of a 300 s connect timeout inside a 2-connection harvest.
+# Puts dead hosts into the group `harvest_unreachable`; every GATHER play excludes it.
+# Safe to omit: with no preflight the group does not exist and nothing is excluded.
+#   -e '{"harvest_probe_groups": ["global_fortinet_firewalls"]}'   limit what is probed (JSON form: a list)
+#   -e harvest_probe_workers=2  -e harvest_probe_timeout=3
+- name: "PREFLIGHT: Probe SSH reachability (TCP only, no login)"
+  hosts: localhost
+  gather_facts: no
+  vars:
+    probe_groups: "{{ harvest_probe_groups | default(['all']) }}"
+    # The secondary is collected through its primary; MTI is operator-excluded.
+    probe_hosts: "{{ probe_groups | map('extract', groups) | select('defined') | flatten | unique | intersect(query('ansible.builtin.inventory_hostnames', ansible_limit | default('all', true))) | difference(['lab-device-014', 'lab-device-077']) | list }}"
+  tasks:
+    - name: "[PREFLIGHT] Probe candidate hosts"
+      ansible.builtin.command: >-
+        python3 {{ playbook_dir }}/harvest_preflight.py
+        --workers {{ harvest_probe_workers | default(2) }}
+        --timeout {{ harvest_probe_timeout | default(3) }}
+      args:
+        stdin: |-
+          {%- set ns = namespace(m={}) -%}
+          {%- for h in probe_hosts -%}
+          {%- set _ = ns.m.update({h: [hostvars[h].ansible_host | default(h), hostvars[h].ansible_port | default(22)]}) -%}
+          {%- endfor -%}
+          {{ ns.m | to_json }}
+      register: harvest_probe
+      changed_when: false
+      failed_when: false
+
+    - name: "[PREFLIGHT] Parse probe result"
+      ansible.builtin.set_fact:
+        harvest_probe_result: "{{ (harvest_probe.stdout | default('{}', true)) | from_json if harvest_probe.rc | default(1) == 0 else {'unreachable': [], 'probed': 0, 'reachable': 0} }}"
+
+    - name: "[PREFLIGHT] Exclude unreachable hosts from this run"
+      ansible.builtin.add_host:
+        name: "{{ item }}"
+        groups: harvest_unreachable
+      loop: "{{ harvest_probe_result.unreachable }}"
+      changed_when: false
+
+    - name: "[PREFLIGHT] Summary"
+      ansible.builtin.debug:
+        msg: "probed {{ harvest_probe_result.probed }}, reachable {{ harvest_probe_result.reachable }}, skipped (SSH port closed): {{ harvest_probe_result.unreachable | join(', ') if harvest_probe_result.unreachable else 'none' }}"

@@ -1,0 +1,175 @@
+---
+- name: "LAB GLOBAL - Intelligent Cisco VPN Hub (Pro v7.5 - Zero Lib)"
+  hosts: "{{ target_hosts }}"
+  gather_facts: no
+  
+  vars:
+    # hub_mode is passed via -e from the shell script
+    # hub_mode: "1" (View Tunnels)
+    # hub_mode: "2" (Overlap Check)
+
+  tasks:
+    # =============================================================
+    # PHASE 1: PARALLEL HA DISCOVERY (ALWAYS RUNS ON BOTH)
+    # =============================================================
+    - name: "HA PHASE: Identifying Active Master Node"
+      import_tasks: ../shared_utils/ha_logic.yml
+
+    - name: "--- HA STATUS REPORT ---"
+      debug:
+        msg: "NODE: {{ inventory_hostname }} | ROLE: {{ 'ACTIVE MASTER' if is_active_node else 'STANDBY NODE' }}"
+
+    # =============================================================
+    # PHASE 2: ACTIVE NODE EXECUTION (MODE 1: VIEW TUNNELS)
+    # =============================================================
+    - block:
+        - name: "[MODE 1] Fetching live VPN session summary (Zero Lib)"
+          no_log: true
+          timeout: 150
+          delegate_to: localhost
+          ansible.builtin.shell: >-
+            sshpass -p '{{ ansible_password }}' ssh -o StrictHostKeyChecking=yes 
+            -o ConnectTimeout=10 {{ ansible_user }}@{{ ansible_host }} "show vpn-sessiondb l2l"
+          register: vpn_raw_ssh
+
+        - name: "[MODE 1] Parsing VPN peers"
+          set_fact:
+            p_ips: "{{ vpn_raw_ssh.stdout | regex_findall('Connection\\s+:\\s+(\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}\\.\\d{1,3})') }}"
+
+        - name: "[MODE 1] VPN OPERATIONAL DASHBOARD"
+          debug:
+            msg: |
+              FIREWALL: {{ inventory_hostname }}
+              ===================================================================
+              ID  | ACTIVE PEER IP ADDRESS
+              -------------------------------------------------------------------
+              {% for ip in (p_ips | unique) %}
+              {{ "%-3s | %-31s" | format(loop.index, ip) }}
+              {% endfor %}
+              -------------------------------------------------------------------
+              TOTAL ACTIVE PEERS: {{ (p_ips | unique) | length }}
+
+        - name: "[MODE 1] Select Peer ID"
+          pause:
+            prompt: "Enter the ID number (1, 2, 3...) to deep-dive on {{ inventory_hostname }} (or Enter to skip)"
+          register: user_selection
+
+        - name: "[MODE 1] Resolving selection"
+          set_fact:
+            peer_list_unique: "{{ p_ips | unique }}"
+            selected_ip: >-
+              {% set sel = user_selection.user_input | default('') | trim %}
+              {% if sel | length > 0 and sel | int > 0 and sel | int <= (p_ips | unique | length) %}
+                {{ (p_ips | unique)[(sel | int) - 1] }}
+              {% else %}
+                ""
+              {% endif %}
+
+        - name: "[MODE 1] Gathering detailed session diagnostics (Zero Lib)"
+          no_log: true
+          timeout: 150
+          when: selected_ip | default('') | trim != ""
+          delegate_to: localhost
+          ansible.builtin.shell: >-
+            sshpass -p '{{ ansible_password }}' ssh -o StrictHostKeyChecking=yes 
+            -o ConnectTimeout=10 {{ ansible_user }}@{{ ansible_host }} "{{ item }}"
+          loop:
+            - "show vpn-sessiondb detail l2l filter peer {{ selected_ip }}"
+            - "show crypto ipsec sa peer {{ selected_ip }}"
+          register: deep_data_ssh
+
+        - name: "[MODE 1] DETAILED DIAGNOSTIC REPORT"
+          when: selected_ip | default('') | trim != ""
+          debug:
+            msg: |
+              PRO DIAGNOSTIC REPORT: {{ selected_ip }} on {{ inventory_hostname }}
+              ==================================================================================
+              [RAW COMMAND OUTPUTS]
+              {% for result in deep_data_ssh.results %}
+              COMMAND: {{ result.item }}
+              ----------------------------------------------------------------------------------
+              {{ result.stdout | default('No data returned') }}
+              {% endfor %}
+              ==================================================================================
+
+      when: is_active_node | bool and hub_mode == "1"
+
+    # =============================================================
+    # PHASE 3: ACTIVE NODE EXECUTION (MODE 2: OVERLAP CHECK)
+    # =============================================================
+    - block:
+        - name: "[MODE 2] Gathering check parameters"
+          pause:
+            prompt: "Proposed REMOTE IP/Subnet to check for overlap (e.g. 198.19.0.10)"
+          register: user_target
+
+        - name: "[MODE 2] Scrape Active IPsec SAs (Zero Lib)"
+          no_log: true
+          timeout: 150
+          delegate_to: localhost
+          ansible.builtin.shell: >-
+            sshpass -p '{{ ansible_password }}' ssh -o StrictHostKeyChecking=yes 
+            -o ConnectTimeout=10 {{ ansible_user }}@{{ ansible_host }} "show crypto ipsec sa detail"
+          register: vpn_sa_asa_ssh
+
+        - name: "[MODE 2] Analyzing VPN Overlaps"
+          set_fact:
+            target_ip: "{{ user_target.user_input | default('198.19.0.10') | regex_replace('/.*$', '') }}"
+          
+        - set_fact:
+            pfx_24: "{{ target_ip | regex_replace('\\.[0-9]+$', '.') }}"
+            pfx_16: "{{ target_ip | regex_replace('\\.[0-9]+\\.[0-9]+$', '.') }}"
+
+        - set_fact:
+            vpn_db: "{{ vpn_sa_asa_ssh.stdout }}"
+            vpn_conflict: "{{ (target_ip in vpn_sa_asa_ssh.stdout) or (pfx_24 in vpn_sa_asa_ssh.stdout) or (pfx_16 in vpn_sa_asa_ssh.stdout) }}"
+            vpn_peer: "{{ vpn_sa_asa_ssh.stdout | regex_search('current_peer:\\s+(\\d+\\.\\d+\\.\\d+\\.\\d+)', '\\1') | first | default('Peer identified in database') }}"
+
+        - name: "[MODE 2] Host Route Search (Zero Lib)"
+          no_log: true
+          timeout: 150
+          delegate_to: localhost
+          ansible.builtin.shell: >-
+            sshpass -p '{{ ansible_password }}' ssh -o StrictHostKeyChecking=yes 
+            -o ConnectTimeout=10 {{ ansible_user }}@{{ ansible_host }} "show route {{ target_ip }}"
+          register: route_host_asa_ssh
+
+        - name: "[MODE 2] Aggregate Route Search (Zero Lib)"
+          no_log: true
+          timeout: 150
+          delegate_to: localhost
+          ansible.builtin.shell: >-
+            sshpass -p '{{ ansible_password }}' ssh -o StrictHostKeyChecking=yes 
+            -o ConnectTimeout=10 {{ ansible_user }}@{{ ansible_host }} "show route {{ pfx_16 }}0.0"
+          register: route_parent_asa_ssh
+
+        - name: "[MODE 2] Evaluating Routing Truth"
+          set_fact:
+            route_is_clean: "{{ ('% Subnet not in table' in route_host_asa_ssh.stdout) and ('% Subnet not in table' in route_parent_asa_ssh.stdout) }}"
+
+        - name: "[MODE 2] VPN READINESS REPORT: {{ inventory_hostname }}"
+          debug:
+            msg:
+              - "===================================================="
+              - "       VPN CONFLICT AUDIT FOR: {{ target_ip }}"
+              - "===================================================="
+              - "[1] ACTIVE VPN TUNNELS"
+              - "Result: {{ '⚠️ CONFLICT - Overlapping subnet found' if vpn_conflict else '✅ CLEAN - No active tunnels' }}"
+              - "{% if vpn_conflict %}Overlapping Peer: {{ vpn_peer }}{% endif %}"
+              - ""
+              - "[2] ROUTING TABLE (RIB/FIB)"
+              - "Result: {{ '✅ CLEAN - Path is available' if route_is_clean else '⚠️ CONFLICT - Path already routed' }}"
+              - "Route Evidence:"
+              - "{{ route_host_asa_ssh.stdout | trim if '% Subnet not in table' not in route_host_asa_ssh.stdout else route_parent_asa_ssh.stdout | trim }}"
+              - ""
+              - "[3] FINAL VERDICT"
+              - "Status: {{ '!!! BLOCKED - OVERLAP DETECTED !!!' if (vpn_conflict or not route_is_clean) else 'READY - Safe to Deploy' }}"
+              - "Note: This destination is already managed by an active configuration."
+              - "===================================================="
+
+      when: is_active_node | bool and hub_mode == "2"
+
+    - name: "Node Summary"
+      debug:
+        msg: "NODE: {{ inventory_hostname }} processed as STANDBY."
+      when: not is_active_node | bool

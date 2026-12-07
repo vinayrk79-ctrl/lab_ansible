@@ -1,0 +1,66 @@
+---
+# ONE-LOGIN collector: facts + running config + device cache in ONE play per device OS (one login per device).
+# Run through collector/run_onelogin.sh. Maintained by hand from here on.
+# =============================================================================
+# RECONCILE: report failed hosts and rebuild the cache from the live inventory
+# (full runs only; never fails the run). Previous state stays in history/v1.
+# =============================================================================
+- name: "REPORT: Reconcile Device Cache"
+  hosts: localhost
+  gather_facts: no
+  vars:
+    wh_root: "{{ lookup('ansible.builtin.env', 'LAB_ANSIBLE_WAREHOUSE') | default(playbook_dir ~ '/../../../data_warehouse', true) }}"
+    cache_base: "{{ wh_root }}/device_cache/encrypted"
+    json_cache_base: "{{ cache_base | replace('device_cache', 'json_data_warehouse/device_cache') }}"
+    dw_cache: "{{ wh_root }}/device_cache"
+    full_run: "{{ (prune_cache | default(false) | bool) and (target_hosts | default('all')) == 'all' and not (harvest_partial | default(false) | bool) }}"
+    # Cache folders written by other hub options (6 = LAB_E, 4 = LAB_C console) are never pruned here.
+    cache_protected_groups: [LAB_E, LAB_C_console_switches, LAB_C_juniper_firewalls]
+    cache_protected_hosts: "{{ cache_protected_groups | map('extract', groups) | select('defined') | flatten | join(',') }}"
+  tasks:
+    - name: "[REPORT] Compare cache with this run and prune stale folders"
+      ansible.builtin.command: >-
+        python3 {{ playbook_dir }}/harvest_cache_reconcile.py
+        --cache-dir {{ cache_base }}
+        --json-dir {{ json_cache_base }}
+        --attempts-dir {{ harvest_attempts_dir | default(dw_cache ~ '/.harvest_attempts') | quote }}
+        --started {{ hostvars['localhost'].harvest_started | default(0) }}
+        --report {{ dw_cache }}/_last_harvest_report.json
+        --protect {{ cache_protected_hosts | quote }}
+        {{ '--prune' if full_run | bool else '' }}
+      register: harvest_report
+      changed_when: false
+      failed_when: false
+
+    - name: "[REPORT] Hosts NOT refreshed and folders removed"
+      ansible.builtin.debug:
+        msg: "{{ harvest_report.stdout_lines | default(['reconcile script failed: ' ~ (harvest_report.stderr | default(''))]) }}"
+
+
+# =============================================================================
+# GLOBAL SECURITY SWEEP (runs last; fails the run if anything stays unencrypted)
+# =============================================================================
+- name: "SECURITY: Sweep and Encrypt All Remaining Cache Files"
+  hosts: localhost
+  gather_facts: no
+  vars:
+    wh_root: "{{ lookup('ansible.builtin.env', 'LAB_ANSIBLE_WAREHOUSE') | default(playbook_dir ~ '/../../../data_warehouse', true) }}"
+    cache_base: "{{ wh_root }}/device_cache/encrypted"
+  tasks:
+    - name: "[SECURITY] Global Sweep of Unencrypted Files"
+      environment: { ANSIBLE_VAULT_PASSWORD_FILE: "{{ lookup('env', 'LAB_ANSIBLE_VAULT_PASSWORD_FILE') | default(playbook_dir ~ '/../../../.ansible_vault-pass', true) }}" }
+      ansible.builtin.shell: |
+        find {{ cache_base }} {{ cache_base | replace('device_cache', 'json_data_warehouse/device_cache') }} -type f \( -name "*.txt" -o -name "*.cfg" -o -name "*.json" \) 2>/dev/null | xargs -r grep -L "^\$ANSIBLE_VAULT;" | xargs -r ansible-vault encrypt --encrypt-vault-id default
+
+
+- name: "SECURITY: Sweep running-config trees (cfg and JSON twins)"
+  hosts: localhost
+  gather_facts: no
+  vars:
+    wh_root: "{{ lookup('ansible.builtin.env', 'LAB_ANSIBLE_WAREHOUSE') | default(playbook_dir ~ '/../../../data_warehouse', true) }}"
+  tasks:
+    - name: "[SECURITY] Encrypt any plaintext running config or JSON twin"
+      environment: { ANSIBLE_VAULT_PASSWORD_FILE: "{{ lookup('env', 'LAB_ANSIBLE_VAULT_PASSWORD_FILE') | default(playbook_dir ~ '/../../../.ansible_vault-pass', true) }}" }
+      ansible.builtin.shell: |
+        find {{ wh_root }}/running_configs/encrypted {{ wh_root }}/json_data_warehouse/running_configs/encrypted -type f \( -name "*.cfg" -o -name "*.json" \) 2>/dev/null | xargs -r grep -L "^\$ANSIBLE_VAULT;" | xargs -r ansible-vault encrypt --encrypt-vault-id default
+      changed_when: false

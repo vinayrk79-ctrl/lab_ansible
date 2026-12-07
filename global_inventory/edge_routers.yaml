@@ -1,0 +1,5 @@
+---
+LAB_A:
+  lab-edge-01:
+    ip: 192.0.2.17
+    note: Synthetic router example

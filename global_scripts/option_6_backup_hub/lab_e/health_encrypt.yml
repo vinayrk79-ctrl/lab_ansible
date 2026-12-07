@@ -1,0 +1,17 @@
+- name: "[SECURITY] Encrypt this device health snapshot"
+  ansible.builtin.command:
+    argv: "{{ ['ansible-vault', 'encrypt', '--encrypt-vault-id', 'default'] + health_encrypt_files }}"
+  environment:
+    ANSIBLE_VAULT_PASSWORD_FILE: "{{ lookup('env', 'LAB_ANSIBLE_VAULT_PASSWORD_FILE') | default(playbook_dir ~ '/../../../.ansible_vault-pass', true) }}"
+  register: health_encrypt_result
+  timeout: 120
+  ignore_errors: true
+  delegate_to: localhost
+  become: false
+  vars:
+    ansible_connection: local
+
+- name: "[SESSION] Record controller encryption failure"
+  ansible.builtin.include_tasks: session_guard.yml
+  vars:
+    session_result: "{{ health_encrypt_result | default({}) }}"

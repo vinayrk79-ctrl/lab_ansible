@@ -1,0 +1,312 @@
+---
+- name: Select the site's switch inventory
+  hosts: localhost
+  gather_facts: false
+  any_errors_fatal: true
+  vars_prompt:
+    - name: input_mac
+      prompt: Enter the MAC address to trace
+      private: false
+  tasks:
+    - name: Verify the site selection
+      ansible.builtin.assert:
+        that:
+          - trace_site | default('') in ['LAB_A', 'LAB_B', 'LAB_C', 'LAB_D', 'LAB_E']
+          - groups.get(trace_site ~ '_switches', []) | length > 0
+        fail_msg: Select a site with switches in the inventory.
+
+    - name: Validate the MAC before selecting any devices
+      ansible.builtin.set_fact:
+        trace_mac: "{{ input_mac | mac_trace_formats }}"
+        trace_switch_group: "{{ trace_site }}_switches"
+
+- name: Locate the MAC on each inventoried switch
+  hosts: "{{ hostvars['localhost'].trace_switch_group | default('mac_trace_empty') }}"
+  gather_facts: false
+  ignore_unreachable: true
+  tasks:
+    - name: Select the platform from inventory
+      vars:
+        login: "{{ (lab_e_creds | default({})).get(inventory_hostname, {}) }}"
+      ansible.builtin.set_fact:
+        trace_vendor: "{{ ansible_network_os | default('') | mac_trace_platform(group_names) }}"
+        trace_login_ready: "{{ 'LAB_E_switches' not in group_names or (login.user is defined and login.pass is defined) }}"
+
+    - name: Apply the LAB_E per-device login used by the switch collectors
+      vars:
+        login: "{{ (lab_e_creds | default({})).get(inventory_hostname, {}) }}"
+      ansible.builtin.set_fact:
+        ansible_user: "{{ login.user }}"
+        ansible_password: "{{ login.pass }}"
+        ansible_become_password: "{{ login.enable | default(omit) }}"
+        ansible_network_cli_ssh_type: paramiko
+        ansible_ssh_common_args: >-
+          -o StrictHostKeyChecking=yes
+          -o HostKeyAlgorithms=+ssh-rsa,ssh-dss -o PubkeyAcceptedKeyTypes=+ssh-rsa,ssh-dss
+          -o KexAlgorithms=+diffie-hellman-group1-sha1,diffie-hellman-group14-sha1
+          -o Ciphers=+aes128-cbc,3des-cbc,aes192-cbc,aes256-cbc
+          -o PubkeyAuthentication=no -o PreferredAuthentications=password,keyboard-interactive
+      no_log: true
+      when:
+        - "'LAB_E_switches' in group_names"
+        - trace_login_ready
+
+    - name: Read switch tables and look up matching interfaces
+      when: trace_vendor != 'unsupported' and trace_login_ready
+      vars:
+        ansible_connection: "{{ 'ssh' if trace_vendor == 'dell' else 'ansible.netcommon.network_cli' }}"
+        ansible_network_os: "{{ {'ios':'cisco.ios.ios','nxos':'cisco.nxos.nxos','dell':'dellemc.os10.os10'}[trace_vendor] }}"
+        trace_mac: "{{ hostvars['localhost'].trace_mac }}"
+      become: "{{ trace_vendor == 'ios' and 'LAB_E_switches' in group_names }}"
+      become_method: enable
+      block:
+        - name: Read the Cisco forwarding table
+          ansible.netcommon.cli_command:
+            command: show mac address-table
+          register: cisco_table
+          when: trace_vendor != 'dell'
+          changed_when: false
+          ignore_errors: true
+          no_log: true
+
+        - name: Read the Dell forwarding table
+          ansible.builtin.raw: show mac address-table
+          register: dell_table
+          when: trace_vendor == 'dell'
+          changed_when: false
+          ignore_errors: true
+          no_log: true
+
+        - name: Keep rows matching the complete MAC address
+          ansible.builtin.set_fact:
+            trace_table: "{{ (dell_table if trace_vendor == 'dell' else cisco_table) | mac_trace_table(trace_mac.dotted) }}"
+
+        - name: Try the legacy Cisco command if the switch rejects the current spelling
+          ansible.netcommon.cli_command:
+            command: show mac-address-table
+          register: legacy_cisco
+          when: trace_table.status == 'unsupported syntax' and trace_vendor != 'dell'
+          changed_when: false
+          ignore_errors: true
+          no_log: true
+
+        - name: Try the legacy Dell command if the switch rejects the current spelling
+          ansible.builtin.raw: show mac-address-table
+          register: legacy_dell
+          when: trace_table.status == 'unsupported syntax' and trace_vendor == 'dell'
+          changed_when: false
+          ignore_errors: true
+          no_log: true
+
+        - name: Interpret the legacy response
+          ansible.builtin.set_fact:
+            trace_table: "{{ (legacy_dell if trace_vendor == 'dell' else legacy_cisco) | mac_trace_table(trace_mac.dotted) }}"
+          when: trace_table.status == 'unsupported syntax'
+
+        - name: Read Cisco neighbors, bundle membership and interface context on hits
+          ansible.netcommon.cli_command:
+            command: "{{ item }}"
+          loop: "{{ trace_table | mac_trace_detail_commands(trace_vendor) }}"
+          register: cisco_details
+          when: trace_vendor != 'dell'
+          changed_when: false
+          ignore_errors: true
+          no_log: true
+
+        - name: Read Dell neighbors, bundle membership and interface context on hits
+          ansible.builtin.raw: "{{ item }}"
+          loop: "{{ trace_table | mac_trace_detail_commands(trace_vendor) }}"
+          register: dell_details
+          when: trace_vendor == 'dell'
+          changed_when: false
+          ignore_errors: true
+          no_log: true
+
+        - name: Keep only topology and port context for the report
+          ansible.builtin.set_fact:
+            trace_topology: "{{ (dell_details if trace_vendor == 'dell' else cisco_details).results | default([]) | mac_trace_topology }}"
+          no_log: true
+
+- name: Look up the existing active-firewall ARP context
+  hosts: "{{ trace_site ~ '_firewalls' if trace_site | default('') in ['LAB_A', 'LAB_B', 'LAB_C'] else 'localhost' }}"
+  gather_facts: false
+  ignore_unreachable: true
+  tasks:
+    - name: Query participating Cisco and Fortinet firewalls
+      when:
+        - hostvars['localhost'].trace_mac is defined
+        - "'global_cisco_asa' in group_names or ('LAB_A_fortinet_firewalls' in group_names and inventory_hostname != 'lab-device-015')"
+      block:
+        - name: Identify the active firewall
+          ansible.builtin.import_tasks: ../shared_utils/ha_logic.yml
+
+        - name: Read Cisco ARP on the active firewall
+          cisco.asa.asa_command:
+            commands: "show arp | include {{ hostvars['localhost'].trace_mac.dotted }}"
+          register: trace_asa_arp
+          changed_when: false
+          ignore_errors: true
+          no_log: true
+          when: "'global_cisco_asa' in group_names and is_active_node | default(false)"
+
+        - name: Read Fortinet ARP on the active firewall
+          ansible.builtin.raw: "get system arp | grep -i {{ hostvars['localhost'].trace_mac.colon }}"
+          register: trace_forti_arp
+          changed_when: false
+          ignore_errors: true
+          no_log: true
+          when: "'LAB_A_fortinet_firewalls' in group_names and is_active_node | default(false)"
+
+- name: Look up ARP on LAB_E firewalls
+  hosts: "{{ 'LAB_E_cisco_firewalls' if trace_site == 'LAB_E' else 'localhost' }}"
+  gather_facts: false
+  ignore_unreachable: true
+  vars:
+    lab_e_logins: "{{ lab_e_creds | default({}) }}"
+    # LAB_E uses aliases ending in -act-sec for some secondary firewalls.
+    lab_e_primary_alias: "{{ inventory_hostname | regex_replace('(?:-act)?-sec$', '-act') }}"
+    lab_e_asa_login: "{{ lab_e_logins.get(inventory_hostname) or lab_e_logins.get(lab_e_primary_alias, {}) }}"
+  tasks:
+    - name: Check the LAB_E ASA per-device login
+      ansible.builtin.set_fact:
+        lab_e_asa_login_ready: "{{ lab_e_asa_login.user | default('') | length > 0 and lab_e_asa_login.pass | default('') | length > 0 }}"
+      no_log: true
+      when: "'LAB_E_cisco_firewalls' in group_names"
+
+    - name: Read ARP on active or standalone LAB_E ASAs
+      when: lab_e_asa_login_ready | default(false)
+      vars:
+        ansible_connection: ansible.netcommon.network_cli
+        ansible_network_os: cisco.asa.asa
+        ansible_network_cli_ssh_type: paramiko
+        ansible_user: "{{ lab_e_asa_login.user }}"
+        ansible_password: "{{ lab_e_asa_login.pass }}"
+        ansible_become_password: "{{ lab_e_asa_login.enable | default(omit) }}"
+        ansible_ssh_common_args: >-
+          -o StrictHostKeyChecking=yes
+          -o KexAlgorithms=+diffie-hellman-group1-sha1,diffie-hellman-group14-sha1
+          -o HostKeyAlgorithms=+ssh-rsa,ssh-dss -o PubkeyAcceptedKeyTypes=+ssh-rsa,ssh-dss
+          -o PubkeyAuthentication=no -o PreferredAuthentications=password,keyboard-interactive
+      become: true
+      become_method: enable
+      block:
+        - name: Read the local ASA failover role
+          cisco.asa.asa_command:
+            commands: [show failover]
+          register: lab_e_asa_ha
+          changed_when: false
+          ignore_errors: true
+          no_log: true
+
+        - name: Record the local ASA failover role
+          ansible.builtin.set_fact:
+            lab_e_asa_role: "{{ lab_e_asa_ha | mac_trace_asa_role }}"
+
+        - name: Look up the MAC in the LAB_E ASA ARP table
+          cisco.asa.asa_command:
+            commands: [show arp]
+          register: lab_e_asa_arp
+          when: lab_e_asa_role in ['active', 'standalone']
+          changed_when: false
+          ignore_errors: true
+          no_log: true
+
+- name: Identify where each same-VLAN forwarding path ends
+  hosts: localhost
+  gather_facts: false
+  tasks:
+    - name: Select learned ports and inventoried neighbors for owner verification
+      ansible.builtin.set_fact:
+        trace_findings: >-
+          {%- set observations = {} -%}
+          {%- for h in groups[trace_switch_group] -%}
+          {%- set d = hostvars[h] -%}
+          {%- set fallback = 'unsupported platform' if d.trace_vendor | default('') == 'unsupported'
+            else ('LAB_E login missing' if not d.trace_login_ready | default(true) else 'not collected') -%}
+          {%- set _ = observations.update({h: {'address': d.ansible_host | default(h),
+            'table': d.trace_table | default({'status': fallback, 'rows': []}),
+            'topology': d.trace_topology | default({})}}) -%}
+          {%- endfor -%}
+          {{ observations | mac_trace_findings(trace_mac.dotted) }}
+      no_log: true
+
+- name: Check local interface addresses for the requested MAC
+  hosts: "{{ hostvars['localhost'].trace_findings.owner_hosts | default([]) or ['localhost'] }}"
+  gather_facts: false
+  ignore_unreachable: true
+  tasks:
+    - name: Read hardware addresses on the selected inventory switches
+      when: inventory_hostname in hostvars['localhost'].trace_findings.owner_hosts
+      vars:
+        ansible_connection: "{{ 'ssh' if trace_vendor == 'dell' else 'ansible.netcommon.network_cli' }}"
+        ansible_network_os: "{{ {'ios':'cisco.ios.ios','nxos':'cisco.nxos.nxos','dell':'dellemc.os10.os10'}[trace_vendor] }}"
+      become: "{{ trace_vendor == 'ios' and 'LAB_E_switches' in group_names }}"
+      become_method: enable
+      block:
+        - name: Read Cisco interface hardware addresses
+          ansible.netcommon.cli_command:
+            command: "{{ 'show interfaces' if trace_vendor == 'ios' else 'show interface' }}"
+          register: trace_cisco_interfaces
+          when: trace_vendor != 'dell'
+          changed_when: false
+          ignore_errors: true
+          no_log: true
+
+        - name: Read Dell interface hardware addresses
+          ansible.builtin.raw: show interface
+          register: trace_dell_interfaces
+          when: trace_vendor == 'dell'
+          changed_when: false
+          ignore_errors: true
+          no_log: true
+
+        - name: Keep interfaces whose current hardware address matches
+          ansible.builtin.set_fact:
+            trace_matching_interfaces: >-
+              {{ (trace_dell_interfaces if trace_vendor == 'dell' else trace_cisco_interfaces)
+                 | mac_trace_matching_interfaces(hostvars['localhost'].trace_mac.dotted) }}
+          no_log: true
+
+- name: Report the learned port and MAC owner
+  hosts: localhost
+  gather_facts: false
+  tasks:
+    - name: "{{ trace_site }} MAC trace for {{ trace_mac.dotted }}"
+      ansible.builtin.debug:
+        msg: >-
+          {%- set verified = {} -%}
+          {%- for h in trace_findings.owner_hosts -%}
+          {%- set _ = verified.update({h: hostvars[h].trace_matching_interfaces | default(none)}) -%}
+          {%- endfor -%}
+          {{ trace_findings | mac_trace_summary(verified, ansible_verbosity | int > 0) }}
+
+    - name: Forwarding path details
+      ansible.builtin.debug:
+        msg: "{{ trace_findings.details }}"
+        verbosity: 1
+
+    - name: Active-firewall ARP evidence
+      ansible.builtin.debug:
+        msg: >-
+          {%- set matches = [] -%}
+          {%- for h in groups[trace_site ~ '_firewalls'] | default([]) -%}
+          {%- for result in [hostvars[h].trace_asa_arp | default({}), hostvars[h].trace_forti_arp | default({})] -%}
+          {%- for line in result | mac_trace_arp_lines(trace_mac) -%}
+          {%- set _ = matches.append(h ~ '  ' ~ line) -%}
+          {%- endfor -%}
+          {%- endfor -%}
+          {%- endfor -%}
+          {{ matches or ['No matching ARP evidence returned'] }}
+      when: trace_site in ['LAB_A', 'LAB_B', 'LAB_C']
+
+    - name: LAB_E firewall ARP evidence
+      ansible.builtin.debug:
+        msg: >-
+          {%- set observations = {} -%}
+          {%- for h in groups.get('LAB_E_cisco_firewalls', []) -%}
+          {%- set d = hostvars[h] -%}
+          {%- set fallback = 'HA check not collected' if d.lab_e_asa_login_ready | default(false) else 'LAB_E firewall login missing' -%}
+          {%- set _ = observations.update({h: [d.lab_e_asa_role | default(fallback), d.lab_e_asa_arp | default({})]}) -%}
+          {%- endfor -%}
+          {{ observations | mac_trace_lab_e_arp_report(trace_mac) }}
+      when: trace_site == 'LAB_E'

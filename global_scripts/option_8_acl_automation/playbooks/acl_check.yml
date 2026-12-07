@@ -1,0 +1,51 @@
+---
+# acl_check.yml — Offline ACL Feasibility Check (read-only, no device contact)
+# Usage:
+#   ansible-playbook global_scripts/option_8_acl_automation/playbooks/acl_check.yml \
+#     -e "src=198.19.5.20 dst=198.19.6.100 proto=tcp port=443"
+#
+# Optional:
+#   -e "format=json"   → outputs JSON instead of human-readable report
+
+- name: ACL Feasibility Check (Offline from Cache)
+  hosts: localhost
+  connection: local
+  gather_facts: no
+
+  vars:
+    src:    "{{ src    | mandatory('src IP is required') }}"
+    dst:    "{{ dst    | mandatory('dst IP is required') }}"
+    proto:  "{{ proto  | default('tcp') }}"
+    port:   "{{ port   | default('any') }}"
+    format: "{{ format | default('human') }}"
+
+  tasks:
+    - name: Run ACL feasibility engine (check mode)
+      ansible.builtin.command:
+        argv:
+          - python3
+          - "{{ playbook_dir }}/../acl_engine.py"
+          - "--src"
+          - "{{ src }}"
+          - "--dst"
+          - "{{ dst }}"
+          - "--proto"
+          - "{{ proto }}"
+          - "--port"
+          - "{{ port }}"
+          - "--mode"
+          - "check"
+          - "--format"
+          - "{{ format }}"
+        chdir: "{{ playbook_dir }}/.."
+      register: acl_result
+      changed_when: false
+
+    - name: Display report
+      ansible.builtin.debug:
+        msg: "{{ acl_result.stdout_lines }}"
+
+    - name: Show any errors
+      ansible.builtin.debug:
+        msg: "{{ acl_result.stderr_lines }}"
+      when: acl_result.stderr_lines | length > 0

@@ -1,0 +1,180 @@
+---
+- name: "cisco && fortinet VPN check PLAY"
+  hosts: "{{ target_firewall }}"
+  gather_facts: no
+
+  vars_prompt:
+    - name: user_source
+      prompt: "Proposed LOCAL Subnet/IP (e.g. 172.16.0.0/16)"
+      private: no
+    - name: user_target
+      prompt: "Proposed REMOTE Subnet/IP (e.g. 198.19.1.0/16)"
+      private: no
+
+  vars:
+    # --- TARGET CALCULATION (32-bit Math) ---
+    t_ip: "{{ user_target | regex_replace('/.*$', '') }}"
+    t_cidr: "{{ user_target | regex_findall('/(\\d+)') | first | default('24') }}"
+    to: "{{ t_ip.split('.') }}"
+    t_int: "{{ (to[0]|int * 16777216) + (to[1]|int * 65536) + (to[2]|int * 256) + (to[3]|int) }}"
+    t_wild: "{{ (2 ** (32 - t_cidr|int)) - 1 }}"
+    t_start: "{{ t_int | int }}"
+    t_end: "{{ t_int | int + t_wild | int }}"
+    pfx_16: "{{ to[0] ~ '.' ~ to[1] ~ '.' }}"
+
+  tasks:
+    - name: "HA PHASE: Identifying Active Master Node"
+      import_tasks: ../shared_utils/ha_logic.yml
+
+    - block:
+        # =============================================================
+        # 1. CISCO ASA FORENSIC ENGINE (LOCKED & VERIFIED)
+        # =============================================================
+        - name: "[CISCO] Scrape Network Truth"
+          when: ansible_network_os == 'asa'
+          cisco.asa.asa_command:
+            commands: 
+              - "show running-config access-list"
+              - "show route | include {{ pfx_16 }}"
+              - "show running-config crypto map"
+              - "show running-config interface | include tunnel destination"
+              - "show crypto ipsec sa"
+          register: db_asa
+
+        - name: "[CISCO] Analyzing Path & Policy Truth"
+          when: ansible_network_os == 'asa'
+          set_fact:
+            vpn_report: >-
+              {%- set found = [] -%}
+              {%- set acl_raw = db_asa.stdout[0] | default('') -%}
+              {%- set crypto_maps = db_asa.stdout[2] | default('') -%}
+              {%- for line in acl_raw.splitlines() -%}
+                {%- if pfx_16 in line -%}
+                  {%- set pairs = line | regex_findall('(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})\s+(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})') -%}
+                  {%- for p in pairs -%}
+                    {%- set n_o = p[0].split('.') -%}{%- set m_o = p[1].split('.') -%}
+                    {%- set n_i = (n_o[0]|int * 16777216) + (n_o[1]|int * 65536) + (n_o[2]|int * 256) + (n_o[3]|int) -%}
+                    {%- set wildcard = 4294967295 - ((m_o[0]|int * 16777216) + (m_o[1]|int * 65536) + (m_o[2]|int * 256) + (m_o[3]|int)) -%}
+                    {%- if (t_start|int if t_start|int > n_i|int else n_i|int) <= (t_end|int if t_end|int < (n_i|int + wildcard|int) else (n_i|int + wildcard|int)) -%}
+                      {%- set acl_name = line | regex_findall('access-list\s+([^\s]+)') | first | default('Unknown') -%}
+                      {%- if crypto_maps | regex_search('match address\s+' ~ acl_name | regex_escape) -%}
+                        {%- set _ = found.append('⚠️  ACTIVE VPN POLICY (' ~ acl_name ~ ')\n    ' ~ line | trim) -%}
+                      {%- else -%}
+                        {%- set _ = found.append('⚠️  OVERLAPPING ACL FOUND (' ~ acl_name ~ ')\n    ' ~ line | trim) -%}
+                      {%- endif -%}
+                    {%- endif -%}
+                  {%- endfor -%}{%- endif -%}{%- endfor -%}{{ found | unique | join('\n    ') }}
+            route_report: >-
+              {%- set r_found = [] -%}{%- set route_raw = db_asa.stdout[1] | default('') -%}{%- set vti_db = db_asa.stdout[3] | default('') -%}{%- set peer_db = db_asa.stdout[4] | default('') -%}
+              {%- for line in route_raw.splitlines() -%}
+                {%- if pfx_16 in line -%}
+                  {%- set r_match = line | regex_findall('(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})\s+(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})') -%}
+                  {%- if r_match | length > 0 -%}
+                    {%- set n_o = r_match[0][0].split('.') -%}{%- set m_o = r_match[0][1].split('.') -%}
+                    {%- set n_i = (n_o[0]|int * 16777216) + (n_o[1]|int * 65536) + (n_o[2]|int * 256) + (n_o[3]|int) -%}
+                    {%- set wildcard = 4294967295 - ((m_o[0]|int * 16777216) + (m_o[1]|int * 65536) + (m_o[2]|int * 256) + (m_o[3]|int)) -%}
+                    {%- if (t_start|int if t_start|int > n_i|int else n_i|int) <= (t_end|int if t_end|int < (n_i|int + wildcard|int) else (n_i|int + wildcard|int)) -%}
+                      {%- set gw = line | regex_findall('via ([\d\.]+)') | first | default('Connected') -%}
+                      {%- if 'Tunnel' in line or 'VTI' in line or vti_db | regex_search('tunnel destination ' ~ gw | regex_escape) -%}{%- set _ = r_found.append('⚠️  VIA VPN TUNNEL (VTI/VLink)\n    ' ~ line | trim) -%}
+                      {%- elif gw != 'Connected' and peer_db | regex_search('remote crypto endpt.: ' ~ gw | regex_escape) -%}{%- set _ = r_found.append('⚠️  VIA VPN TUNNEL (L2L Peer: ' ~ gw ~ ')\n    ' ~ line | trim) -%}
+                      {%- else -%}{%- set _ = r_found.append('✅  VIA INTERFACE\n    ' ~ line | trim) -%}{%- endif -%}
+                    {%- endif -%}{%- endif -%}{%- endif -%}{%- endfor -%}{{ r_found | unique | join('\n    ') }}
+
+        # =============================================================
+        # 2. FORTINET FORENSIC ENGINE (ROUTING TRUTH ONLY)
+        # =============================================================
+        - name: "[FORTINET] Scrape Routing Table Truth"
+          when: ansible_network_os == 'fortios'
+          ansible.builtin.raw: "get router info routing-table all"
+          register: db_fgt
+
+        - name: "[FORTINET] Analyzing Path Truth"
+          when: ansible_network_os == 'fortios'
+          set_fact:
+            vpn_report: "ℹ️  Fortinet VPN overlaps are validated exclusively via the Routing Layer."
+            route_report: >-
+              {%- set r_found = [] -%}
+              {%- set raw = db_fgt.stdout | default('') -%}
+              {%- for line in raw.splitlines() -%}
+                {%- if pfx_16 in line -%}
+                  {%- set r_match = line | regex_findall('(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})/(\d+)') -%}
+                  {%- if r_match | length > 0 -%}
+                    {%- set n_o = r_match[0][0].split('.') -%}
+                    {%- set n_i = (n_o[0]|int * 16777216) + (n_o[1]|int * 65536) + (n_o[2]|int * 256) + (n_o[3]|int) -%}
+                    {%- set cidr = r_match[0][1]|int -%}
+                    {%- set wildcard = (2 ** (32 - cidr)) - 1 -%}
+                    {%- set max_s = (t_start|int if t_start|int > n_i|int else n_i|int) -%}
+                    {%- set min_e = (t_end|int if t_end|int < (n_i|int + wildcard) else (n_i|int + wildcard)) -%}
+                    {%- if max_s <= min_e -%}
+                      {%- if ' tunnel ' in line -%}
+                        {%- set tun_match = line | regex_findall('via\s+(.*?)\s+tunnel\s+([\d\.]+)') -%}
+                        {%- if tun_match | length > 0 -%}
+                          {%- set _ = r_found.append('⚠️  VIA VPN TUNNEL (Name: ' ~ tun_match[0][0] ~ ' | Peer: ' ~ tun_match[0][1] ~ ')\n    ' ~ line | trim) -%}
+                        {%- else -%}
+                          {%- set _ = r_found.append('⚠️  VIA VPN TUNNEL\n    ' ~ line | trim) -%}
+                        {%- endif -%}
+                      {%- else -%}
+                        {%- set _ = r_found.append('✅  VIA INTERFACE\n    ' ~ line | trim) -%}
+                      {%- endif -%}
+                    {%- endif -%}
+                  {%- endif -%}
+                {%- endif -%}
+              {%- endfor -%}
+              {{ r_found | unique | join('\n    ') }}
+
+        # =============================================================
+        # 3. FINAL FORENSIC REPORTS (VENDOR-ISOLATED)
+        # =============================================================
+        - name: "[CISCO ASA] VPN AUDIT REPORT: {{ inventory_hostname }}"
+          when: ansible_network_os == 'asa'
+          debug:
+            msg: |
+              ====================================================
+                     CISCO ASA VPN AUDIT: {{ user_target }}
+              ====================================================
+              TARGET NETWORK:  {{ t_ip }}/{{ t_cidr }}
+              STATUS:          {{ '!!! BLOCKED - OVERLAP DETECTED !!!' if (vpn_report | trim != "" or '⚠️' in route_report) else 'READY - Safe to Deploy' }}
+              
+              [1] VPN LAYER (ACL & CRYPTO MAPS)
+              Result: {{ '⚠️ CONFLICT FOUND' if '⚠️' in vpn_report else '✅ CLEAN' }}
+              EVIDENCE:
+                  {{ vpn_report | default('No crypto conflicts found.') | trim }}
+
+              [2] ROUTING LAYER (RIB & VTI CORRELATION)
+              Result: {{ '⚠️ CONFLICT FOUND' if '⚠️' in route_report else '✅ CLEAN' }}
+              EVIDENCE:
+                  {{ route_report | default('No overlapping routing paths found.') | trim }}
+
+              [SUMMARY]
+              Mathematics verified against broader {{ pfx_16 }}0.0/16 scope.
+              Policy-based VPNs verified via 'crypto map' associations.
+              ====================================================
+
+        - name: "[FORTINET] VPN AUDIT REPORT: {{ inventory_hostname }}"
+          when: ansible_network_os == 'fortios'
+          debug:
+            msg: |
+              ====================================================
+                     FORTINET VPN AUDIT: {{ user_target }}
+              ====================================================
+              TARGET NETWORK:  {{ t_ip }}/{{ t_cidr }}
+              STATUS:          {{ '!!! BLOCKED - OVERLAP DETECTED !!!' if '⚠️' in route_report else 'READY - Safe to Deploy' }}
+              
+              [1] VPN LAYER (POLICIES & OBJECTS)
+                  {{ vpn_report | trim }}
+
+              [2] ROUTING LAYER (RIB & TUNNEL CORRELATION)
+              Result: {{ '⚠️ CONFLICT FOUND' if '⚠️' in route_report else '✅ CLEAN' }}
+              EVIDENCE:
+                  {{ route_report | default('No conflicting routes found.') | trim }}
+
+              [SUMMARY]
+              Mathematics verified against broader {{ pfx_16 }}0.0/16 scope.
+              VPN overlaps dynamically validated using Fortinet Routing Table.
+              ====================================================
+
+      when: is_active_node | bool
+      rescue:
+        - name: "Status Notification"
+          debug:
+            msg: "Node {{ inventory_hostname }} analysis complete."

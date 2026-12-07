@@ -1,0 +1,82 @@
+---
+- name: "Switch Forensics: Port Capacity Planner"
+  hosts: "{{ target_hosts }}"
+  gather_facts: no
+
+  tasks:
+    - name: "[HA] Initializing Role"
+      import_tasks: ../shared_utils/ha_logic.yml
+
+    - block:
+        - name: "[NX-OS] Analyzing Interface Status"
+          when: ansible_network_os == 'nxos'
+          cisco.nxos.nxos_command:
+            commands: ["show interface status | include notconnect"]
+          register: nxos_ports
+
+        - name: "[OS10] Analyzing Interface Status"
+          when: ansible_network_os == 'dellemc.os10.os10'
+          ansible.builtin.raw: "show interface status | grep 'Down' | no-more"
+          register: dell_ports
+
+        - name: "[IOS] Analyzing Interface Status"
+          when: ansible_network_os == 'ios'
+          cisco.ios.ios_command:
+            commands: ["show interface status | include notconnect"]
+          register: ios_ports
+
+        - name: "[NX-OS] Filtering Reserved/Uplink Ports"
+          when: ansible_network_os == 'nxos'
+          set_fact:
+            available_ports: >-
+              {% set available = [] %}
+              {% if nxos_ports.stdout_lines[0] is defined %}
+                {% for line in nxos_ports.stdout_lines[0] %}
+                  {% set l_line = line | lower %}
+                  {% if 'uplink' not in l_line and 'trunk' not in l_line and 'reserved' not in l_line %}
+                    {% set _ = available.append(line.split()[0]) %}
+                  {% endif %}
+                {% endfor %}
+              {% endif %}
+              {{ available }}
+
+        - name: "[OS10] Filtering Reserved/Uplink Ports"
+          when: ansible_network_os == 'dellemc.os10.os10'
+          set_fact:
+            available_ports: >-
+              {% set available = [] %}
+              {% if dell_ports.stdout_lines is defined %}
+                {% for line in dell_ports.stdout_lines %}
+                  {% set l_line = line | lower %}
+                  {% if 'uplink' not in l_line and 'trunk' not in l_line and 'reserved' not in l_line %}
+                    {% set _ = available.append(line.split()[0]) %}
+                  {% endif %}
+                {% endfor %}
+              {% endif %}
+              {{ available }}
+
+        - name: "[IOS] Filtering Reserved/Uplink Ports"
+          when: ansible_network_os == 'ios'
+          set_fact:
+            available_ports: >-
+              {% set available = [] %}
+              {% if ios_ports.stdout_lines[0] is defined %}
+                {% for line in ios_ports.stdout_lines[0] %}
+                  {% set l_line = line | lower %}
+                  {% if 'uplink' not in l_line and 'trunk' not in l_line and 'reserved' not in l_line %}
+                    {% set _ = available.append(line.split()[0]) %}
+                  {% endif %}
+                {% endfor %}
+              {% endif %}
+              {{ available }}
+
+        - name: "CAPACITY REPORT: {{ inventory_hostname }}"
+          debug:
+            msg:
+              - "------------------------------------------------"
+              - "SWITCH: {{ inventory_hostname }}"
+              - "TOTAL DOWN/NOT-CONNECT: {{ (nxos_ports.stdout_lines[0] | length) if nxos_ports.stdout else (ios_ports.stdout_lines[0] | length) if ios_ports.stdout else (dell_ports.stdout_lines | length) }}"
+              - "ESTIMATED FREE PORTS: {{ available_ports | length }}"
+              - "PORT CANDIDATES: {{ available_ports | join(', ') }}"
+              - "------------------------------------------------"
+      when: is_active_node | bool

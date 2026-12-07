@@ -1,0 +1,94 @@
+---
+# =============================================================================
+# SANITIZED FIREWALL BACKUP (UNENCRYPTED EXPORT)
+# =============================================================================
+# Backup root: <warehouse>/running_configs/unencrypted/<SITE>/firewalls/
+# =============================================================================
+
+- name: "SANITIZED FIREWALL BACKUP"
+  hosts: "global_cisco_asa:global_fortinet_firewalls:global_juniper_firewalls:!*-sec:!*-sec*:!*-2:!*-B"
+  connection: local
+  gather_facts: no
+  vars:
+    wh_root: "{{ lookup('ansible.builtin.env', 'LAB_ANSIBLE_WAREHOUSE') | default(playbook_dir ~ '/../../data_warehouse', true) }}"
+    unencrypted_root: "{{ wh_root }}/running_configs/unencrypted"
+    backup_site: "{{ 'LAB_A' if 'LAB_A' in group_names else 'LAB_B' if 'LAB_B' in group_names else 'LAB_C' if 'LAB_C' in group_names else 'LAB_D' if 'LAB_D' in group_names else 'LAB_E' if 'LAB_E' in group_names else 'MISC' }}"
+    backup_dir:  "{{ unencrypted_root }}/{{ backup_site }}/firewalls"
+    raw_backup_file: "{{ wh_root }}/.state/sanitize_raw/{{ inventory_hostname }}_raw.cfg"
+    clean_backup_file: "{{ backup_dir }}/{{ inventory_hostname }}.cfg"
+    os_type: "{{ 'asa' if 'global_cisco_asa' in group_names else 'fortinet' if 'global_fortinet_firewalls' in group_names else 'junos' if 'global_juniper_firewalls' in group_names else 'unknown' }}"
+
+  tasks:
+    - name: "[LOCAL] Ensure Target Directory Exists"
+      delegate_to: localhost
+      ansible.builtin.file:
+        path: "{{ backup_dir }}"
+        state: directory
+
+    - name: "[LOCAL] Check Cache Status"
+      delegate_to: localhost
+      ansible.builtin.shell: |
+        FILE="{{ wh_root }}/running_configs/encrypted/{{ backup_site }}/firewalls/{{ inventory_hostname }}.cfg"
+        if [ ! -f "$FILE" ]; then
+            echo "missing"
+        elif [ -n "$(find "$FILE" -mtime -7 2>/dev/null)" ]; then
+            echo "fresh"
+        else
+            echo "stale"
+        fi
+      register: cache_status
+      changed_when: false
+
+    - name: "[LOCAL] Notify if Cache is Missing"
+      ansible.builtin.debug:
+        msg: "Cache for {{ inventory_hostname }} is MISSING entirely. Skipping."
+      when: cache_status.stdout == 'missing'
+
+    - name: "[LOCAL] Notify if Cache is Stale"
+      ansible.builtin.debug:
+        msg: "Cache for {{ inventory_hostname }} is STALE (older than 7 days), but proceeding."
+      when: cache_status.stdout == 'stale'
+
+    - name: "[LOCAL] Ensure private staging directory for the raw config"
+      delegate_to: localhost
+      ansible.builtin.file:
+        path: "{{ raw_backup_file | dirname }}"
+        state: directory
+        mode: '0700'
+
+    - name: "[LOCAL] Read and Decrypt Cached Config to Temp File"
+      delegate_to: localhost
+      ansible.builtin.copy:
+        src: "{{ wh_root }}/running_configs/encrypted/{{ backup_site }}/firewalls/{{ inventory_hostname }}.cfg"
+        dest: "{{ raw_backup_file }}"
+        mode: '0600'
+      when: cache_status.stdout != 'missing'
+
+    - name: "[LOCAL] Sanitize Configuration"
+      delegate_to: localhost
+      ansible.builtin.command: >
+        python3 {{ playbook_dir }}/firewall_sanitizer.py
+        --os-type {{ os_type }}
+        --input {{ raw_backup_file }}
+        --output {{ clean_backup_file }}
+      when: cache_status.stdout != 'missing'
+
+    - name: "[LOCAL] Cleanup Temporary Raw File"
+      delegate_to: localhost
+      ansible.builtin.file:
+        path: "{{ raw_backup_file }}"
+        state: absent
+      when: cache_status.stdout != 'missing'
+
+- name: "ENSURE UNENCRYPTED BACKUP AUTO-CLEANUP"
+  hosts: localhost
+  gather_facts: no
+  vars:
+    wh_root: "{{ lookup('ansible.builtin.env', 'LAB_ANSIBLE_WAREHOUSE') | default(playbook_dir ~ '/../../data_warehouse', true) }}"
+  tasks:
+    - name: "[LOCAL] Schedule Auto-Cleanup Cron Job"
+      ansible.builtin.cron:
+        name: "Auto-Cleanup Unencrypted Firewall Configs"
+        minute: "*/15"
+        job: "find {{ wh_root }}/running_configs/unencrypted -type f -mmin +60 -delete && find {{ wh_root }}/running_configs/unencrypted -type d -empty -delete"
+        state: present

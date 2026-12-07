@@ -1,0 +1,22 @@
+---
+# LAB Network Automation Platform — Ansible Galaxy collections
+# Install:  ansible-galaxy collection install -r onboarding/collections.yml --upgrade
+#
+# Version floors chosen for ansible-core 2.21 compatibility (2026).
+collections:
+  - name: ansible.netcommon
+    version: "==8.6.2"
+  - name: ansible.utils
+    version: "==6.1.0"
+  - name: cisco.ios
+    version: "==11.5.1"
+  - name: cisco.asa
+    version: "==7.0.0"
+  - name: cisco.nxos
+    version: "==11.2.0"
+  - name: fortinet.fortios
+    version: "==2.6.0"
+  - name: junipernetworks.junos
+    version: "==11.1.1"
+  - name: community.general
+    version: "==13.4.0"

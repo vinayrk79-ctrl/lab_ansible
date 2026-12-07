@@ -1,0 +1,58 @@
+---
+- name: IP Address Locator
+  hosts: global_cisco_asa,global_fortinet_firewalls,global_juniper_firewalls,global_cisco_ios_routers:!LAB_B_edge_routers:!LAB_C_edge_routers
+  gather_facts: no
+  connection: network_cli
+
+  vars_prompt:
+    - name: login_user
+      prompt: "Enter your Network Username"
+      private: no
+    - name: login_password
+      prompt: "Enter your Network Password"
+      private: yes
+    - name: search_ip
+      prompt: "Enter the IP Address (Format: x.x.x.x)"
+      private: no
+
+  vars:
+    ansible_user: "{{ login_user }}"
+    ansible_password: "{{ login_password }}"
+
+  tasks:
+    - name: "SEARCH: Cisco (ASA/IOS) Config"
+      when: ansible_network_os in ['cisco.asa', 'cisco.ios.ios']
+      ansible.netcommon.cli_command:
+        command: "show run | include {{ search_ip }}"
+      register: cisco_ip_config
+      ignore_errors: yes
+
+    - name: "SEARCH: Cisco (ASA/IOS) ARP Table"
+      when: ansible_network_os in ['cisco.asa', 'cisco.ios.ios']
+      ansible.netcommon.cli_command:
+        command: "show arp | include {{ search_ip }}"
+      register: cisco_ip_arp
+      ignore_errors: yes
+
+    - name: "SEARCH: Fortinet Firewalls"
+      when: ansible_network_os == 'fortinet.fortios.fortios'
+      ansible.netcommon.cli_command:
+        command: "diagnose ip address list | grep {{ search_ip }}"
+      register: fortinet_ip_output
+      ignore_errors: yes
+
+    - name: "SEARCH: Juniper Firewalls"
+      when: ansible_network_os == 'junipernetworks.junos.junos'
+      ansible.netcommon.cli_command:
+        command: "show configuration | display set | match {{ search_ip }}"
+      register: juniper_ip_config
+      ignore_errors: yes
+
+    - name: "FOUND: Result Location"
+      debug:
+        msg: 
+          - "DEVICE: {{ inventory_hostname }}"
+          - "CONFIG: {{ cisco_ip_config.stdout | default('N/A') }}"
+          - "ARP/STATE: {{ cisco_ip_arp.stdout | default(fortinet_ip_output.stdout | default(juniper_ip_config.stdout | default('N/A'))) }}"
+      when: 
+        - (cisco_ip_config.stdout | default('') != '') or (cisco_ip_arp.stdout | default('') != '') or (fortinet_ip_output.stdout | default('') != '') or (juniper_ip_config.stdout | default('') != '')

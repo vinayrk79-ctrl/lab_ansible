@@ -1,0 +1,78 @@
+# Read-only snapshots. Optional unsupported commands never suppress core backup.
+# Firmware differences are recorded as unavailable, never guessed as healthy.
+health_profiles:
+  asa:
+    - {id: version, command: "show version", required: true}
+    - {id: cpu, command: "show cpu usage"}
+    - {id: clock, command: "show clock"}
+    - {id: ntp, command: "show ntp status"}
+    - {id: ha, command: "show failover"}
+  ios:
+    - {id: version, command: "show version", required: true}
+    - {id: cpu, command: "show processes cpu | include CPU utilization"}
+    - {id: memory, command: "show memory statistics"}
+    - {id: clock, command: "show clock detail"}
+    - {id: ntp, command: "show ntp status"}
+    - {id: interface_errors, command: "show interfaces | include line protocol|input errors|output errors|drops"}
+    - {id: environment, command: "show environment all"}
+  nxos:
+    - {id: version, command: "show version", required: true}
+    - {id: resources, command: "show system resources"}
+    - {id: clock, command: "show clock"}
+    - {id: ntp, command: "show ntp peer-status"}
+    - {id: environment, command: "show environment"}
+    - {id: interface_errors, command: "show interface counters errors"}
+  fortios:
+    - {id: version, command: "get system status", required: true, reuse: true}
+    - {id: resources, command: "get system performance status"}
+    - {id: ha, command: "get system ha status"}
+    - {id: ntp, command: "diagnose sys ntp status"}
+  dell:
+    - {id: version, command: "show version", required: true, reuse: true}
+    - {id: inventory, command: "show inventory", reuse: true}
+    - {id: clock, command: "show clock"}
+    - {id: resources, command: "show processes cpu"}
+    - {id: memory, command: "show processes memory"}
+    - {id: environment, command: "show environment"}
+  junos:
+    - {id: version, command: "show version", required: true, reuse: true}
+    - {id: uptime, command: "show system uptime"}
+    - {id: resources, command: "show chassis routing-engine"}
+    - {id: system_alarms, command: "show system alarms"}
+    - {id: chassis_alarms, command: "show chassis alarms"}
+    - {id: ha, command: "show chassis cluster status"}
+
+# Optional reads in the existing device pass.
+# Commands operate in the current routing context; they do not switch VRFs/VDOMs.
+# A protocol absent from a platform profile is reported as not_collected.
+routing_profiles:
+  asa:
+    - {id: ospf_status, protocol: ospf, category: routing, command: "show ospf"}
+    - {id: ospf_neighbors, protocol: ospf, category: routing, command: "show ospf neighbor"}
+    - {id: bgp_summary, protocol: bgp, category: routing, command: "show bgp summary"}
+    - {id: rip_database, protocol: rip, category: routing, command: "show rip database"}
+  ios:
+    - {id: protocols, protocol: overview, category: routing, command: "show ip protocols"}
+    - {id: ospf_neighbors, protocol: ospf, category: routing, command: "show ip ospf neighbor"}
+    - {id: bgp_summary, protocol: bgp, category: routing, command: "show ip bgp summary"}
+    - {id: rip_database, protocol: rip, category: routing, command: "show ip rip database"}
+    - {id: isis_neighbors, protocol: isis, category: routing, command: "show isis neighbors"}
+  nxos:
+    - {id: ospf_neighbors, protocol: ospf, category: routing, command: "show ip ospf neighbors"}
+    - {id: bgp_summary, protocol: bgp, category: routing, command: "show ip bgp summary"}
+    - {id: rip_neighbors, protocol: rip, category: routing, command: "show ip rip neighbor"}
+    - {id: rip_status, protocol: rip, category: routing, command: "show ip rip"}
+    - {id: isis_neighbors, protocol: isis, category: routing, command: "show isis adjacency"}
+  fortios:
+    - {id: ospf_status, protocol: ospf, category: routing, command: "get router info ospf status"}
+    - {id: ospf_neighbors, protocol: ospf, category: routing, command: "get router info ospf neighbor"}
+    - {id: bgp_summary, protocol: bgp, category: routing, command: "get router info bgp summary"}
+    - {id: rip_interfaces, protocol: rip, category: routing, command: "get router info rip interface"}
+    - {id: rip_database, protocol: rip, category: routing, command: "get router info rip database"}
+    - {id: isis_neighbors, protocol: isis, category: routing, command: "get router info isis neighbor"}
+  junos:
+    - {id: ospf_neighbors, protocol: ospf, category: routing, command: "show ospf neighbor"}
+    - {id: bgp_summary, protocol: bgp, category: routing, command: "show bgp summary"}
+    - {id: rip_neighbors, protocol: rip, category: routing, command: "show rip neighbor"}
+    - {id: rip_statistics, protocol: rip, category: routing, command: "show rip statistics"}
+    - {id: isis_neighbors, protocol: isis, category: routing, command: "show isis adjacency"}

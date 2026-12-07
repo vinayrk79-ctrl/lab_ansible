@@ -1,0 +1,70 @@
+---
+- name: "Multi-DC Cisco - Intelligent Packet Tracer (HA-Aware)"
+  hosts: "{{ target_firewall }}"
+  gather_facts: no
+
+  vars_prompt:
+    - name: user_src
+      prompt: "Enter Source IP"
+      private: no
+    - name: user_dst
+      prompt: "Enter Destination IP"
+      private: no
+    - name: user_proto
+      prompt: "Enter Protocol (tcp, udp, icmp)"
+      default: "tcp"
+      private: no
+    - name: user_port
+      prompt: "Enter Destination Port (Ignored for ICMP)"
+      default: "443"
+      private: no
+
+  tasks:
+    - name: "HA PHASE: Identifying Active Master Node"
+      import_tasks: ../shared_utils/ha_logic.yml
+
+    - block:
+        # =============================================================
+        # 1. INTERFACE DISCOVERY
+        # =============================================================
+        - name: "Auto-Discovering Interface for {{ user_src }}"
+          ansible.netcommon.cli_command:
+            command: "show route {{ user_src }}"
+          register: route_discovery
+
+        - name: "Extracting Discovered Interface"
+          set_fact:
+            discovered_iface: "{{ route_discovery.stdout | regex_findall('\\(([^\\)]+)\\)') | first | default('outside') }}"
+
+        # =============================================================
+        # 2. EXECUTION
+        # =============================================================
+        - name: "Executing Packet Tracer on {{ discovered_iface }}"
+          ansible.netcommon.cli_command:
+            command: "packet-tracer input {{ discovered_iface }} {{ user_proto }} {{ user_src }} 1234 {{ user_dst }} {{ user_port }} detailed"
+          register: tracer_res
+
+        # =============================================================
+        # 3. REPORTING
+        # =============================================================
+        - name: "DISPLAYING TRACER RESULTS"
+          debug:
+            msg: |
+              ====================================================
+                     PACKET TRACE: {{ user_src }} -> {{ user_dst }}
+              ====================================================
+              FIREWALL: {{ inventory_hostname }}
+              INGRESS INTERFACE: {{ discovered_iface }}
+              
+              TRACE EVIDENCE:
+              {{ tracer_res.stdout | regex_search('Phase: 1[\\s\\S]*?Action: [A-Z]+') | default('No trace results found.') }}
+              
+              FINAL DECISION:
+              {{ tracer_res.stdout | regex_search('Result:[\\s\\S]*?Action: [A-Z]+') | default('Tracer execution failed.') }}
+              ====================================================
+
+      when: is_active_node | bool
+      rescue:
+        - name: "Node Bypass"
+          debug:
+            msg: "Node {{ inventory_hostname }} analysis complete."

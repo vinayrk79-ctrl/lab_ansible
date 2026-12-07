@@ -1,0 +1,1261 @@
+---
+# LAB_E OS10 and IOS reads. Compare remote tasks against ../prod/ol_50_switches.yml.
+
+- name: "LAB_E BACKUP: Cisco IOS Switches"
+  hosts: "LAB_E_cisco_switches:&{{ target_hosts | default('all') }}"
+  gather_facts: no
+  no_log: true
+  module_defaults:
+    ansible.builtin.copy:
+      mode: '0600'
+  serial: "{{ harvest_max_inflight | default(2) | int }}"
+  ignore_errors: true
+  ignore_unreachable: true
+  strategy: free
+  vars:
+    wh_root: "{{ lookup('ansible.builtin.env', 'LAB_ANSIBLE_WAREHOUSE') | default(playbook_dir ~ '/../../../data_warehouse', true) }}"
+    ol_site: LAB_E
+    ol_type: switches
+    ansible_connection: network_cli
+    ansible_network_os: ios
+    ansible_command_timeout: 300
+    ansible_connect_timeout: 30
+    ansible_network_cli_retries: 0
+    cache_base: "{{ wh_root }}/device_cache/encrypted"
+    lab_e_host_creds: "{{ (lab_e_creds | default({})).get(inventory_hostname, {}) }}"
+    ansible_user: "{{ lab_e_host_creds.user | default(omit) }}"
+    ansible_password: "{{ lab_e_host_creds.pass | default(omit) }}"
+    ansible_become_password: "{{ lab_e_host_creds.enable | default(omit) }}"
+    ansible_network_cli_ssh_type: paramiko
+    ansible_ssh_common_args: >-
+      -o StrictHostKeyChecking=yes
+      -o HostKeyAlgorithms=+ssh-rsa,ssh-dss
+      -o PubkeyAcceptedKeyTypes=+ssh-rsa,ssh-dss
+      -o KexAlgorithms=+diffie-hellman-group1-sha1,diffie-hellman-group14-sha1
+  tasks:
+    - name: "[OL] Which parts apply to this host (facts / running config / cache), from the old scopes"
+      ansible.builtin.set_fact:
+        ol_facts_scope: true
+        ol_cfg_scope: "{{ (config_enabled | default(true) | bool) and (include_ios_switch_cfg | default(true) | bool) }}"
+        ol_cache_scope: true
+        ol_cfg_file: "{{ wh_root }}/running_configs/encrypted/{{ ol_site }}/{{ ol_type }}/{{ inventory_hostname }}.cfg"
+        ol_cfg_json: "{{ wh_root }}/json_data_warehouse/running_configs/encrypted/{{ ol_site }}/{{ ol_type }}/{{ inventory_hostname }}.json"
+
+    - name: "[OL] Stat existing running-config file"
+      delegate_to: localhost
+      become: false
+      vars:
+        ansible_connection: local
+      ansible.builtin.stat:
+        path: "{{ ol_cfg_file }}"
+        get_checksum: false
+      register: ol_cfg_stat
+      when: ol_cfg_scope | bool
+
+    - name: "[OL] Decide whether to pull the running config now"
+      ansible.builtin.set_fact:
+        ol_cfg_do: "{{ (ol_cfg_scope | bool) and ((force_config | default(true) | bool) or (not (ol_cfg_stat.stat.exists | default(false))) or (((lookup('pipe', 'date +%s') | int) - (ol_cfg_stat.stat.mtime | default(0) | int)) > ((config_max_age_h | default(24) | float) * 3600))) }}"
+
+    - name: "[OL] Structured device facts (same session as the cache commands)"
+      when: ol_facts_scope | bool
+      become: yes
+      become_method: enable
+      block:
+        - name: "[CISCO IOS] Get Native Facts (not EDGE routers)"
+          timeout: 330
+          cisco.ios.ios_facts:
+            gather_subset: min
+          register: cisco_ios_facts
+          when:
+            - "ol_facts_scope | bool"
+            - "not (group_names | select('match', '.*edge_routers$') | list)"
+            - "not (harvest_connection_failed | default(false) | bool)"
+          vars:
+            ansible_connection: network_cli
+            ansible_network_os: cisco.ios.ios
+          ignore_errors: yes
+
+
+        - name: '[SESSION] Record remote failure before the next command'
+          vars:
+            session_result: '{{ cisco_ios_facts | default({}) }}'
+          block: &session_guard_tasks
+            - name: '[SESSION] Remember remote failure'
+              no_log: true
+              ansible.builtin.set_fact:
+                harvest_connection_failed: |-
+                  {{ (harvest_connection_failed | default(false) | bool)
+                     or (session_result is failed)
+                     or (session_result is unreachable)
+                     or ((session_result.results | default([]) | select('unreachable') | list | length) > 0)
+                     or ((session_result.rc | default(0) | int) != 0)
+                     or ((session_result.msg | default('') | string |
+                          regex_search('(?i)authentication|permission denied|timed? out|timeout|connection (?:closed|reset|refused)|unable to connect')) is not none)
+                     or ((session_result.results | default([]) | selectattr('msg', 'defined') |
+                          map(attribute='msg') | join(' ') |
+                          regex_search('(?i)authentication|permission denied|timed? out|timeout|connection (?:closed|reset|refused)|unable to connect')) is not none) }}
+              when: not (session_result.skipped | default(false) | bool)
+            - name: '[SESSION] Report that further remote work is stopped'
+              when:
+              - not (session_result.skipped | default(false) | bool)
+              - harvest_connection_failed | default(false) | bool
+              - not (harvest_connection_failure_reported | default(false) | bool)
+              block:
+                - name: '[SESSION] Record first connection failure in audit'
+                  ansible.builtin.fail:
+                    msg: Remote work stopped for this host after a failed command or connection.
+                  ignore_errors: true
+                - name: '[SESSION] Remember that the failure was reported'
+                  ansible.builtin.set_fact:
+                    harvest_connection_failure_reported: true
+
+    - name: "[OL] CONFIG: IOS (same session as the cache commands)"
+      when:
+        - ol_cfg_do | bool
+      become: yes
+      become_method: enable
+      block:
+        - name: "[IOS] Extract Configuration"
+          when: "not (harvest_connection_failed | default(false) | bool)"
+          timeout: 330
+          no_log: true
+          cisco.ios.ios_command: { commands: ["show running-config"] }
+          register: ol_out
+          ignore_errors: yes
+
+
+        - name: '[SESSION] Record remote failure before the next command'
+          vars:
+            session_result: '{{ ol_out | default({}) }}'
+          block: *session_guard_tasks
+
+    - name: "[OL] CACHE: original cache commands and saves (same session)"
+      when: ol_cache_scope | bool
+      become: yes
+      become_method: enable
+      block:
+        - name: "[IOS SWITCH] Get VLANs"
+          when: "not (harvest_connection_failed | default(false) | bool)"
+          timeout: 330
+          cisco.ios.ios_command: { commands: ["show vlan brief"] }
+          register: ios_vlan
+          failed_when: false
+
+
+        - name: '[SESSION] Record remote failure before the next command'
+          vars:
+            session_result: '{{ ios_vlan | default({}) }}'
+          block: *session_guard_tasks
+
+        - name: "[IOS SWITCH] Get MAC Address Table"
+          when: "not (harvest_connection_failed | default(false) | bool)"
+          timeout: 330
+          cisco.ios.ios_command: { commands: ["show mac address-table"] }
+          register: ios_mac
+          failed_when: false
+
+
+        - name: '[SESSION] Record remote failure before the next command'
+          vars:
+            session_result: '{{ ios_mac | default({}) }}'
+          block: *session_guard_tasks
+
+        - name: "[IOS SWITCH] Get EtherChannels (LACP)"
+          when: "not (harvest_connection_failed | default(false) | bool)"
+          timeout: 330
+          cisco.ios.ios_command: { commands: ["show etherchannel summary"] }
+          register: ios_lacp
+          failed_when: false
+
+
+        - name: '[SESSION] Record remote failure before the next command'
+          vars:
+            session_result: '{{ ios_lacp | default({}) }}'
+          block: *session_guard_tasks
+
+        - name: "[IOS SWITCH] Get Spanning-Tree"
+          when: "not (harvest_connection_failed | default(false) | bool)"
+          timeout: 330
+          cisco.ios.ios_command: { commands: ["show spanning-tree summary"] }
+          register: ios_stp
+          failed_when: false
+
+
+        - name: '[SESSION] Record remote failure before the next command'
+          vars:
+            session_result: '{{ ios_stp | default({}) }}'
+          block: *session_guard_tasks
+
+        - name: "[IOS] Get interface state"
+          when: not (harvest_connection_failed | default(false) | bool)
+          timeout: 330
+          cisco.ios.ios_command: { commands: ["show interfaces"] }
+          register: ios_interfaces
+          ignore_errors: true
+
+        - name: '[SESSION] Record remote failure before the next command'
+          vars:
+            session_result: '{{ ios_interfaces | default({}) }}'
+          block: *session_guard_tasks
+
+        - name: "[IOS] Get ARP table"
+          when: not (harvest_connection_failed | default(false) | bool)
+          timeout: 330
+          cisco.ios.ios_command: { commands: ["show arp"] }
+          register: ios_arp
+          ignore_errors: true
+
+        - name: '[SESSION] Record remote failure before the next command'
+          vars:
+            session_result: '{{ ios_arp | default({}) }}'
+          block: *session_guard_tasks
+
+
+    - name: '[HEALTH] Capture device health in the existing device pass'
+      vars:
+        health_vendor: ios
+        health_existing_outputs: {}
+        health_native_facts: '{{ cisco_ios_facts.ansible_facts | default({}) }}'
+      when:
+      - health_enabled | default(true) | bool
+      - ol_cache_scope | default(true) | bool
+      block:
+        - name: '[HEALTH] Load platform read definitions'
+          ansible.builtin.include_vars:
+            file: "{{ playbook_dir }}/../health_profiles.yml"
+            name: health_definitions
+        - name: '[HEALTH] Start this device snapshot'
+          ansible.builtin.set_fact:
+            health_records: []
+            health_captured_at: '{{ now(utc=true, fmt=''%Y-%m-%dT%H:%M:%SZ'') }}'
+            health_specs: '{{ health_definitions.health_profiles[health_vendor] + (health_definitions.routing_profiles | default({})).get(health_vendor, []) }}'
+        - name: '[HEALTH] Ensure private snapshot folders before saving output'
+          ansible.builtin.file:
+            path: '{{ item }}'
+            state: directory
+            mode: '0700'
+          loop:
+          - '{{ cache_base }}/{{ inventory_hostname }}'
+          - '{{ cache_base | replace(''device_cache'', ''json_data_warehouse/device_cache'') }}/{{ inventory_hostname }}'
+          delegate_to: localhost
+          become: false
+          vars:
+            ansible_connection: local
+        - name: '[SESSION] Record health transport failure'
+          vars:
+            session_result: '{{ health_mux_results.records | default([]) | health_mux_session_result }}'
+          block: *session_guard_tasks
+        - name: '[HEALTH] Capture version'
+          vars:
+            health_spec: '{{ health_specs | selectattr(''id'', ''equalto'', ''version'') | first }}'
+          when: '''version'' in (health_specs | map(attribute=''id'') | list)'
+          block: &health_ios_read_tasks
+            - name: '[HEALTH] Require an existing persistent connection before another read'
+              harvest_connection_ready: {}
+              register: health_connection_state
+              timeout: 5
+            - name: '[SESSION] Stop remote work if the existing connection has expired'
+              vars:
+                session_result: '{{ {''health_unavailable'': true} | health_session_result }}'
+              when:
+              - not (health_connection_state.ready | default(false) | bool)
+              - health_spec.id not in (health_existing_outputs | default({}))
+              block: *session_guard_tasks
+            - name: '[HEALTH] Read IOS snapshot command'
+              harvest_existing_command:
+                module: cisco.ios.ios_command
+                read_id: '{{ health_spec.id }}'
+                socket_path: '{{ health_connection_state.socket_path | default(none) }}'
+                commands:
+                - '{{ health_spec.command }}'
+              register: health_ios_result
+              become: false
+              timeout: 35
+              failed_when: false
+              vars:
+                ansible_command_timeout: 20
+                harvest_optional_read: true
+              when:
+              - health_connection_state.ready | default(false) | bool
+              - health_spec.id not in (health_existing_outputs | default({}))
+              - not (harvest_connection_failed | default(false) | bool)
+            - name: '[SESSION] Record health transport failure'
+              vars:
+                session_result: '{{ health_ios_result | default({}) | health_session_result }}'
+              block: *session_guard_tasks
+            - name: '[HEALTH] Select this command result'
+              ansible.builtin.set_fact:
+                health_result: '{%- if health_spec.id in (health_existing_outputs | default({})) -%} {{ health_existing_outputs[health_spec.id] }} {%- elif health_vendor in [''fortios'',
+                  ''dell''] -%} {{ health_mux_results.records | default([]) | selectattr(''spec.id'', ''equalto'', health_spec.id) | map(attribute=''result'') | first | default({''skipped'':
+                  true}) }} {%- elif not (health_connection_state.ready | default(false) | bool) -%} {{ {''health_unavailable'': true} }} {%- else -%} {{ {''asa'': health_asa_result
+                  | default({}), ''ios'': health_ios_result | default({}), ''nxos'': health_nxos_result | default({}), ''junos'': health_junos_result | default({})}[health_vendor]
+                  }} {%- endif -%}'
+            - name: '[HEALTH] Classify this result without exposing exception text'
+              ansible.builtin.set_fact:
+                health_current: '{{ health_result | health_record(health_spec, health_captured_at) }}'
+            - name: '[HEALTH] Save valid raw output without replacing it with an error'
+              ansible.builtin.copy:
+                content: '{{ health_current.output }}'
+                dest: '{{ cache_base }}/{{ inventory_hostname }}/{{ ''version'' if health_spec.id == ''version'' else (''routing_'' if health_spec.category | default(''health'')
+                  == ''routing'' else ''health_'') ~ health_spec.id }}.txt'
+                mode: '0600'
+              register: health_saved_output
+              when:
+              - health_current.status == 'captured'
+              delegate_to: localhost
+              become: false
+              vars:
+                ansible_connection: local
+            - name: '[HEALTH] Record actual write status and source path'
+              ansible.builtin.set_fact:
+                health_records: '{{ health_records + [health_current | combine({''saved'': (health_saved_output is not failed and not (health_saved_output.skipped | default(false))),
+                  ''path'': cache_base ~ ''/'' ~ inventory_hostname ~ ''/'' ~ (''version'' if health_spec.id == ''version'' else (''routing_'' if health_spec.category | default(''health'')
+                  == ''routing'' else ''health_'') ~ health_spec.id) ~ ''.txt''})] }}'
+        - name: '[HEALTH] Capture cpu'
+          vars:
+            health_spec: '{{ health_specs | selectattr(''id'', ''equalto'', ''cpu'') | first }}'
+          when: '''cpu'' in (health_specs | map(attribute=''id'') | list)'
+          block: *health_ios_read_tasks
+        - name: '[HEALTH] Capture memory'
+          vars:
+            health_spec: '{{ health_specs | selectattr(''id'', ''equalto'', ''memory'') | first }}'
+          when: '''memory'' in (health_specs | map(attribute=''id'') | list)'
+          block: *health_ios_read_tasks
+        - name: '[HEALTH] Capture clock'
+          vars:
+            health_spec: '{{ health_specs | selectattr(''id'', ''equalto'', ''clock'') | first }}'
+          when: '''clock'' in (health_specs | map(attribute=''id'') | list)'
+          block: *health_ios_read_tasks
+        - name: '[HEALTH] Capture ntp'
+          vars:
+            health_spec: '{{ health_specs | selectattr(''id'', ''equalto'', ''ntp'') | first }}'
+          when: '''ntp'' in (health_specs | map(attribute=''id'') | list)'
+          block: *health_ios_read_tasks
+        - name: '[HEALTH] Capture interface_errors'
+          vars:
+            health_spec: '{{ health_specs | selectattr(''id'', ''equalto'', ''interface_errors'') | first }}'
+          when: '''interface_errors'' in (health_specs | map(attribute=''id'') | list)'
+          block: *health_ios_read_tasks
+        - name: '[HEALTH] Capture environment'
+          vars:
+            health_spec: '{{ health_specs | selectattr(''id'', ''equalto'', ''environment'') | first }}'
+          when: '''environment'' in (health_specs | map(attribute=''id'') | list)'
+          block: *health_ios_read_tasks
+        - name: '[HEALTH] Capture protocols'
+          vars:
+            health_spec: '{{ health_specs | selectattr(''id'', ''equalto'', ''protocols'') | first }}'
+          when: '''protocols'' in (health_specs | map(attribute=''id'') | list)'
+          block: *health_ios_read_tasks
+        - name: '[HEALTH] Capture ospf_neighbors'
+          vars:
+            health_spec: '{{ health_specs | selectattr(''id'', ''equalto'', ''ospf_neighbors'') | first }}'
+          when: '''ospf_neighbors'' in (health_specs | map(attribute=''id'') | list)'
+          block: *health_ios_read_tasks
+        - name: '[HEALTH] Capture bgp_summary'
+          vars:
+            health_spec: '{{ health_specs | selectattr(''id'', ''equalto'', ''bgp_summary'') | first }}'
+          when: '''bgp_summary'' in (health_specs | map(attribute=''id'') | list)'
+          block: *health_ios_read_tasks
+        - name: '[HEALTH] Capture rip_database'
+          vars:
+            health_spec: '{{ health_specs | selectattr(''id'', ''equalto'', ''rip_database'') | first }}'
+          when: '''rip_database'' in (health_specs | map(attribute=''id'') | list)'
+          block: *health_ios_read_tasks
+        - name: '[HEALTH] Capture isis_neighbors'
+          vars:
+            health_spec: '{{ health_specs | selectattr(''id'', ''equalto'', ''isis_neighbors'') | first }}'
+          when: '''isis_neighbors'' in (health_specs | map(attribute=''id'') | list)'
+          block: *health_ios_read_tasks
+        - name: '[HEALTH] Build a snapshot with explicit per-command status'
+          ansible.builtin.set_fact:
+            health_snapshot_data: '{{ health_records | health_snapshot(health_vendor, inventory_hostname, health_captured_at, health_native_facts | default({})) }}'
+        - name: '[HEALTH] Save snapshot and JSON twin'
+          ansible.builtin.copy:
+            content: '{{ health_snapshot_data | to_nice_json }}'
+            dest: '{{ item }}/system_health.json'
+            mode: '0600'
+          loop:
+          - '{{ cache_base }}/{{ inventory_hostname }}'
+          - '{{ cache_base | replace(''device_cache'', ''json_data_warehouse/device_cache'') }}/{{ inventory_hostname }}'
+          delegate_to: localhost
+          become: false
+          vars:
+            ansible_connection: local
+        - name: '[HEALTH] Build the exact files written by this snapshot'
+          ansible.builtin.set_fact:
+            health_encrypt_files: '{{ [cache_base ~ ''/'' ~ inventory_hostname ~ ''/system_health.json'', (cache_base | replace(''device_cache'', ''json_data_warehouse/device_cache''))
+              ~ ''/'' ~ inventory_hostname ~ ''/system_health.json''] + (health_records | selectattr(''saved'', ''equalto'', true) | map(attribute=''path'') | list) }}'
+        - name: '[SECURITY] Encrypt health output after remote reads'
+          when:
+          - health_encrypt_now | default(true) | bool
+          block: &health_encrypt_tasks
+            - name: '[SECURITY] Encrypt this device health snapshot'
+              ansible.builtin.command:
+                argv: '{{ [''ansible-vault'', ''encrypt'', ''--encrypt-vault-id'', ''default''] + health_encrypt_files }}'
+              environment:
+                ANSIBLE_VAULT_PASSWORD_FILE: '{{ lookup(''env'', ''ANSIBLE_VAULT_PASSWORD_FILE'') | default(lookup(''env'', ''HOME'') ~ ''/.ansible_vault-pass'', true) }}'
+              register: health_encrypt_result
+              timeout: 120
+              ignore_errors: true
+              delegate_to: localhost
+              become: false
+              vars:
+                ansible_connection: local
+            - name: '[SESSION] Record controller encryption failure'
+              vars:
+                session_result: '{{ health_encrypt_result | default({}) }}'
+              block: *session_guard_tasks
+        - name: '[HEALTH] Report missing required identity output'
+          ansible.builtin.fail:
+            msg: Required device identity output was not collected/saved; see encrypted system_health.json.
+          ignore_errors: true
+          when:
+          - not health_snapshot_data.required_complete
+
+    - name: "[OL] Save switch topology and legacy cache outputs"
+      when: ol_cache_scope | bool
+      block:
+        - name: "[LOCAL] Check at least one command succeeded on this host"
+          ansible.builtin.set_fact:
+            host_reached: "{{ ([ios_vlan, ios_mac, ios_lacp, ios_stp] | reject('failed') | reject('unreachable') | list | length) > 0 }}"
+
+        - name: "Ensure IOS Switch Cache Directory"
+          delegate_to: localhost
+          vars: { ansible_connection: local }
+          ansible.builtin.file:
+            path: "{{ cache_base }}/{{ inventory_hostname }}"
+            state: directory
+            mode: '0755'
+
+        - name: "JSON Ensure IOS Switch Cache Directory"
+          delegate_to: localhost
+          vars: { ansible_connection: local }
+          ansible.builtin.file:
+            path: "{{ cache_base | replace('device_cache', 'json_data_warehouse/device_cache') }}/{{ inventory_hostname }}"
+            state: directory
+            mode: '0755'
+
+        - name: "Save IOS Switch Cache"
+          no_log: true
+          delegate_to: localhost
+          vars: { ansible_connection: local }
+          ansible.builtin.copy:
+            content: |
+              === VLAN ===
+              {{ ios_vlan.stdout | default('') }}
+              === MAC TABLE ===
+              {{ ios_mac.stdout | default('') }}
+              === LACP / PORT-CHANNELS ===
+              {{ ios_lacp.stdout | default('') }}
+              === SPANNING-TREE ===
+              {{ ios_stp.stdout | default('') }}
+            dest: "{{ cache_base }}/{{ inventory_hostname }}/switch_topology.txt"
+          when: ios_lacp is defined and ios_lacp is not failed and ios_lacp is not unreachable and ios_mac is defined and ios_mac is not failed and ios_mac is not unreachable and ios_stp is defined and ios_stp is not failed and ios_stp is not unreachable and ios_vlan is defined and ios_vlan is not failed and ios_vlan is not unreachable
+
+        - name: "Save JSON IOS Switch Cache"
+          no_log: true
+          delegate_to: localhost
+          vars: { ansible_connection: local }
+          ansible.builtin.copy:
+            content: "{{ {'vlan': ios_vlan.stdout_lines | default([]), 'mac_table': ios_mac.stdout_lines | default([]), 'lacp': ios_lacp.stdout_lines | default([]), 'stp': ios_stp.stdout_lines | default([]) } | to_nice_json }}"
+            dest: "{{ cache_base | replace('device_cache', 'json_data_warehouse/device_cache') }}/{{ inventory_hostname }}/switch_topology.json"
+          when: ios_lacp is defined and ios_lacp is not failed and ios_lacp is not unreachable and ios_mac is defined and ios_mac is not failed and ios_mac is not unreachable and ios_stp is defined and ios_stp is not failed and ios_stp is not unreachable and ios_vlan is defined and ios_vlan is not failed and ios_vlan is not unreachable
+
+        - name: "Save IOS Switch Meta"
+          no_log: true
+          delegate_to: localhost
+          vars: { ansible_connection: local }
+          ansible.builtin.copy:
+            content: "{{ {'hostname': inventory_hostname, 'vendor': 'ios', 'harvested_at': now(fmt='%Y-%m-%dT%H:%M:%S')} | to_nice_json }}"
+            dest: "{{ cache_base }}/{{ inventory_hostname }}/_meta.json"
+          when: host_reached | bool
+
+        - name: "Save JSON IOS Switch Meta"
+          no_log: true
+          delegate_to: localhost
+          vars: { ansible_connection: local }
+          ansible.builtin.copy:
+            content: "{{ {'hostname': inventory_hostname, 'vendor': 'ios', 'harvested_at': now(fmt='%Y-%m-%dT%H:%M:%S')} | to_nice_json }}"
+            dest: "{{ cache_base | replace('device_cache', 'json_data_warehouse/device_cache') }}/{{ inventory_hostname }}/_meta.json"
+          when: host_reached | bool
+
+        - name: '[SAVE] interfaces'
+          vars:
+            save_file: interfaces
+            save_ok: "{{ ios_interfaces is defined and ios_interfaces is not failed and ios_interfaces is not unreachable and not (ios_interfaces.skipped | default(false)) }}"
+            save_txt: "{{ ios_interfaces.stdout[0] | default('') }}"
+          block: &switch_cache_save
+            - name: "[SAVE] Write switch cache output"
+              ansible.builtin.copy:
+                content: "{{ save_txt }}"
+                dest: "{{ cache_base }}/{{ inventory_hostname }}/{{ save_file }}.txt"
+                mode: '0600'
+              delegate_to: localhost
+              become: false
+              vars: { ansible_connection: local }
+              when:
+                - save_ok | bool
+                - save_txt | trim | length > 0
+                - not (save_txt | regex_search('(?im)^\s*(?:%\s*(?:Invalid|Error|Unknown)|syntax error|command parse error|Command fail)'))
+
+        - name: '[SAVE] mac_table'
+          vars:
+            save_file: mac_table
+            save_ok: "{{ ios_mac is defined and ios_mac is not failed and ios_mac is not unreachable and not (ios_mac.skipped | default(false)) }}"
+            save_txt: "{{ ios_mac.stdout[0] | default('') }}"
+          block: *switch_cache_save
+
+        - name: '[SAVE] arp'
+          vars:
+            save_file: arp
+            save_ok: "{{ ios_arp is defined and ios_arp is not failed and ios_arp is not unreachable and not (ios_arp.skipped | default(false)) }}"
+            save_txt: "{{ ios_arp.stdout[0] | default('') }}"
+          block: *switch_cache_save
+
+        - name: '[SAVE] Legacy IOS switch version inventory'
+          vars:
+            save_file: inventory
+            save_ok: "{{ version_record.saved | default(false) }}"
+            save_txt: "{{ version_record.output | default('') }}"
+            version_record: "{{ health_records | default([]) | selectattr('id', 'equalto', 'version') | first | default({}) }}"
+          block: *switch_cache_save
+
+    - name: "[OL] Save structured device facts"
+      when: ol_facts_scope | bool
+      block:
+        - name: "[LOCAL] Decide whether this device's data may be saved"
+          vars:
+            gather_results: "{{ [fgt_status | default({}), cisco_asa_facts | default({}), cisco_ios_facts | default({}), cisco_nxos_facts | default({}), dell_raw | default({}), junos_ver_json | default({}), junos_hw_json | default({})] }}"
+          ansible.builtin.set_fact:
+            ol_facts_ok: >-
+              {{
+                (gather_results | select('failed') | list | length == 0)
+                and (gather_results | select('unreachable') | list | length == 0)
+              }}
+
+        - name: "[LOCAL] Report devices skipped (nothing saved)"
+          ansible.builtin.debug:
+            msg: "{{ inventory_hostname }}: gather failed - nothing saved"
+          when: not ol_facts_ok | bool
+
+        - name: "Ensure Device Cache Directory Exists"
+          ansible.builtin.file:
+            path: "{{ cache_base }}/{{ inventory_hostname }}"
+            state: directory
+            mode: '0755'
+          delegate_to: localhost
+          become: false
+          vars:
+            ansible_connection: local
+          when: ol_facts_ok | bool
+          ignore_errors: yes
+
+        - name: "Ensure JSON Device Cache Directory Exists"
+          ansible.builtin.file:
+            path: "{{ cache_base | replace('device_cache', 'json_data_warehouse/device_cache') }}/{{ inventory_hostname }}"
+            state: directory
+            mode: '0755'
+          delegate_to: localhost
+          become: false
+          vars:
+            ansible_connection: local
+          when: ol_facts_ok | bool
+          ignore_errors: yes
+
+        - name: "[LOCAL] Save Structured JSON to Cache"
+          no_log: true
+          ansible.builtin.copy:
+            content: "{{ {'cisco_asa_facts': cisco_asa_facts.ansible_facts | default({}), 'cisco_ios_facts': cisco_ios_facts.ansible_facts | default({}), 'cisco_nxos_facts': cisco_nxos_facts.ansible_facts | default({}), 'dell_facts': dell_facts.ansible_facts | default({}), 'junos_ver': junos_ver_json.stdout | default([]), 'junos_hw': junos_hw_json.stdout | default([]), 'fgt_status': fgt_status.stdout_lines | default([]) } | to_nice_json }}"
+            dest: "{{ cache_base }}/{{ inventory_hostname }}/inventory_structured.json"
+          delegate_to: localhost
+          become: false
+          vars:
+            ansible_connection: local
+          when: ol_facts_ok | bool
+          ignore_errors: yes
+
+        - name: "[LOCAL] Save Structured JSON to JSON Warehouse"
+          no_log: true
+          ansible.builtin.copy:
+            content: "{{ {'cisco_asa_facts': cisco_asa_facts.ansible_facts | default({}), 'cisco_ios_facts': cisco_ios_facts.ansible_facts | default({}), 'cisco_nxos_facts': cisco_nxos_facts.ansible_facts | default({}), 'dell_facts': dell_facts.ansible_facts | default({}), 'junos_ver': junos_ver_json.stdout | default([]), 'junos_hw': junos_hw_json.stdout | default([]), 'fgt_status': fgt_status.stdout_lines | default([]) } | to_nice_json }}"
+            dest: "{{ cache_base | replace('device_cache', 'json_data_warehouse/device_cache') }}/{{ inventory_hostname }}/inventory_structured.json"
+          delegate_to: localhost
+          become: false
+          vars:
+            ansible_connection: local
+          when: ol_facts_ok | bool
+          ignore_errors: yes
+
+    - name: "[OL] Save running config outputs"
+      when: ol_cfg_do | bool
+      block:
+        - name: "[OL] Save IOS config, JSON twin, encrypt"
+          when: "(ol_out is defined) and (ol_out is not failed) and (ol_out is not unreachable) and (ol_out.stdout is defined) and ((ol_out.stdout[0] | default('') | length) > 0)"
+          block:
+            - name: "[OL] Ensure config directories"
+              delegate_to: localhost
+              become: false
+              vars:
+                ansible_connection: local
+              ansible.builtin.file:
+                path: "{{ item }}"
+                state: directory
+                mode: '0755'
+              loop:
+                - "{{ ol_cfg_file | dirname }}"
+                - "{{ ol_cfg_json | dirname }}"
+                - "{{ cache_base }}/{{ inventory_hostname }}"
+
+            - name: "[OL] Write config file"
+              no_log: true
+              delegate_to: localhost
+              become: false
+              vars:
+                ansible_connection: local
+              ansible.builtin.copy:
+                content: |
+                  # ============================================================
+                  # CONFIG BACKUP: {{ inventory_hostname }}
+                  # DATE: {{ lookup('pipe', 'date +%Y-%m-%d_%H:%M:%S') }}
+                  # ============================================================
+                  {{ ol_out.stdout[0] }}
+                dest: "{{ ol_cfg_file }}"
+                mode: '0600'
+              register: ol_cfg_write
+
+            - name: "[OL] Save raw running config for offline tools"
+              delegate_to: localhost
+              become: false
+              vars:
+                ansible_connection: local
+              ansible.builtin.copy:
+                content: "{{ ol_out.stdout[0] }}"
+                dest: "{{ cache_base }}/{{ inventory_hostname }}/running_config.txt"
+                mode: '0600'
+              register: ol_cfg_cache_write
+
+            - name: "[OL] Write JSON twin from the file just written"
+              delegate_to: localhost
+              become: false
+              vars:
+                ansible_connection: local
+              ansible.builtin.command: >-
+                python3 {{ (playbook_dir ~ '/../../shared_utils/lab_warehouse_paths.py') | quote }} cfg2json
+                --src {{ ol_cfg_file | quote }} --dst {{ ol_cfg_json | quote }} --nested
+              register: ol_cfg_json_write
+              changed_when: true
+
+            - name: "[OL] Encrypt config files at rest"
+              delegate_to: localhost
+              become: false
+              vars:
+                ansible_connection: local
+              environment: { ANSIBLE_VAULT_PASSWORD_FILE: "{{ lookup('env', 'LAB_ANSIBLE_VAULT_PASSWORD_FILE') | default(playbook_dir ~ '/../../../.ansible_vault-pass', true) }}" }
+              ansible.builtin.shell: |
+                printf '%s\n' {{ ol_cfg_file | quote }} {{ ol_cfg_json | quote }} | xargs -r grep -L "^\$ANSIBLE_VAULT;" | xargs -r ansible-vault encrypt --encrypt-vault-id default
+              register: ol_cfg_encrypt
+              changed_when: true
+
+            - name: "[OL] Record running config write status"
+              ansible.builtin.set_fact:
+                ol_cfg_saved: >-
+                  {{ [ol_cfg_write, ol_cfg_cache_write, ol_cfg_json_write, ol_cfg_encrypt]
+                     | reject('failed') | list | length == 4 }}
+
+        - name: "[OL] Release config text from memory"
+          ansible.builtin.set_fact:
+            ol_out: {}
+            ol_out2: {}
+
+    - name: "[SECURITY] Encrypt this device's cache files at rest"
+      delegate_to: localhost
+      become: false
+      vars:
+        ansible_connection: local
+        json_cache_base: "{{ cache_base | replace('device_cache', 'json_data_warehouse/device_cache') }}"
+      environment: { ANSIBLE_VAULT_PASSWORD_FILE: "{{ lookup('env', 'LAB_ANSIBLE_VAULT_PASSWORD_FILE') | default(playbook_dir ~ '/../../../.ansible_vault-pass', true) }}" }
+      ansible.builtin.shell: |
+        find {{ (cache_base ~ '/' ~ item) | quote }} {{ (json_cache_base ~ '/' ~ item) | quote }} -maxdepth 1 -type f \( -name '*.txt' -o -name '*.cfg' -o -name '*.json' \) -print0 2>/dev/null |
+          xargs -0 -r grep -L -Z '^\$ANSIBLE_VAULT;' | xargs -0 -r ansible-vault encrypt --encrypt-vault-id default
+      loop: "{{ [inventory_hostname] }}"
+      register: cache_encrypt_result
+
+    - name: "[SESSION] Close persistent connection after this device"
+      ansible.builtin.meta: reset_connection
+
+  post_tasks:
+    - name: "[STATUS] Record LAB_E device result"
+      ansible.builtin.set_fact:
+        lab_e_backup_complete: >-
+          {{ not (harvest_connection_failed | default(false) | bool)
+             and (health_snapshot_data.required_complete | default(true) | bool)
+             and (not (ol_cfg_do | bool) or (ol_cfg_saved | default(false) | bool))
+             and not (cache_encrypt_result | default({}) is failed) }}
+
+- name: "LAB_E BACKUP: Dell Switches"
+  hosts: "LAB_E_dell_switches:&{{ target_hosts | default('all') }}"
+  gather_facts: no
+  no_log: true
+  module_defaults:
+    ansible.builtin.copy:
+      mode: '0600'
+  serial: "{{ harvest_max_inflight | default(2) | int }}"
+  ignore_errors: true
+  ignore_unreachable: true
+  strategy: free
+  vars:
+    wh_root: "{{ lookup('ansible.builtin.env', 'LAB_ANSIBLE_WAREHOUSE') | default(playbook_dir ~ '/../../../data_warehouse', true) }}"
+    ol_site: LAB_E
+    ol_type: switches
+    ansible_connection: ssh
+    ansible_network_os: dellemc.os10.os10
+    ansible_command_timeout: 300
+    ansible_connect_timeout: 30
+    ansible_network_cli_retries: 0
+    cache_base: "{{ wh_root }}/device_cache/encrypted"
+    lab_e_host_creds: "{{ (lab_e_creds | default({})).get(inventory_hostname, {}) }}"
+    ansible_user: "{{ lab_e_host_creds.user | default(omit) }}"
+    ansible_password: "{{ lab_e_host_creds.pass | default(omit) }}"
+    ansible_ssh_common_args: >-
+      -o StrictHostKeyChecking=yes
+      -o HostKeyAlgorithms=+ssh-rsa,ssh-dss
+      -o PubkeyAcceptedKeyTypes=+ssh-rsa,ssh-dss
+      -o KexAlgorithms=+diffie-hellman-group1-sha1,diffie-hellman-group14-sha1
+      -o Ciphers=+aes128-cbc,3des-cbc,aes192-cbc,aes256-cbc
+      -o PubkeyAuthentication=no
+      -o PreferredAuthentications=password,keyboard-interactive
+  tasks:
+    - name: "[OL] Which parts apply to this host (facts / running config / cache), from the old scopes"
+      ansible.builtin.set_fact:
+        ol_facts_scope: true
+        ol_cfg_scope: "{{ config_enabled | default(true) | bool }}"
+        ol_cache_scope: true
+        ol_cfg_file: "{{ wh_root }}/running_configs/encrypted/{{ ol_site }}/{{ ol_type }}/{{ inventory_hostname }}.cfg"
+        ol_cfg_json: "{{ wh_root }}/json_data_warehouse/running_configs/encrypted/{{ ol_site }}/{{ ol_type }}/{{ inventory_hostname }}.json"
+
+    - name: "[OL] Stat existing running-config file"
+      delegate_to: localhost
+      become: false
+      vars:
+        ansible_connection: local
+      ansible.builtin.stat:
+        path: "{{ ol_cfg_file }}"
+        get_checksum: false
+      register: ol_cfg_stat
+      when: ol_cfg_scope | bool
+
+    - name: "[OL] Decide whether to pull the running config now"
+      ansible.builtin.set_fact:
+        ol_cfg_do: "{{ (ol_cfg_scope | bool) and ((force_config | default(true) | bool) or (not (ol_cfg_stat.stat.exists | default(false))) or (((lookup('pipe', 'date +%s') | int) - (ol_cfg_stat.stat.mtime | default(0) | int)) > ((config_max_age_h | default(24) | float) * 3600))) }}"
+
+    - name: "[OL] Structured device facts (same session as the cache commands)"
+      when: ol_facts_scope | bool
+      block:
+        - name: "[DELL] Get Details (CLI Fallback)"
+          timeout: 330
+          ansible.builtin.raw: "show version"
+          register: dell_raw
+          when:
+            - "not (harvest_connection_failed | default(false) | bool)"
+          ignore_errors: yes
+
+
+        - name: '[SESSION] Record remote failure before the next command'
+          vars:
+            session_result: '{{ dell_raw | default({}) }}'
+          block: *session_guard_tasks
+
+        - name: "[DELL] Map Facts"
+          ansible.builtin.set_fact:
+            dell_facts:
+              ansible_facts:
+                raw_version: "{{ dell_raw.stdout_lines | default([]) }}"
+
+    - name: "[OL] CONFIG: Dell (same session as the cache commands)"
+      when:
+        - ol_cfg_do | bool
+      block:
+        - name: "[DELL] Extract Configuration"
+          when: "not (harvest_connection_failed | default(false) | bool)"
+          timeout: 330
+          no_log: true
+          ansible.builtin.raw: "show running-configuration"
+          register: ol_out
+          ignore_errors: yes
+
+
+        - name: '[SESSION] Record remote failure before the next command'
+          vars:
+            session_result: '{{ ol_out | default({}) }}'
+          block: *session_guard_tasks
+
+    - name: "[OL] CACHE: original cache commands and saves (same session)"
+      when: ol_cache_scope | bool
+      block:
+        - name: "[DELL] Get VLANs"
+          when: "not (harvest_connection_failed | default(false) | bool)"
+          timeout: 330
+          ansible.builtin.raw: "show vlan"
+          register: dell_vlan
+          failed_when: false
+
+
+        - name: '[SESSION] Record remote failure before the next command'
+          vars:
+            session_result: '{{ dell_vlan | default({}) }}'
+          block: *session_guard_tasks
+
+        - name: "[DELL] Get MAC Address Table"
+          when: "not (harvest_connection_failed | default(false) | bool)"
+          timeout: 330
+          ansible.builtin.raw: "show mac address-table"
+          register: dell_mac
+          failed_when: false
+
+
+        - name: '[SESSION] Record remote failure before the next command'
+          vars:
+            session_result: '{{ dell_mac | default({}) }}'
+          block: *session_guard_tasks
+
+        - name: "[DELL] Get Port-Channels (LACP)"
+          when: "not (harvest_connection_failed | default(false) | bool)"
+          timeout: 330
+          ansible.builtin.raw: "show port-channel summary"
+          register: dell_lacp
+          failed_when: false
+
+
+        - name: '[SESSION] Record remote failure before the next command'
+          vars:
+            session_result: '{{ dell_lacp | default({}) }}'
+          block: *session_guard_tasks
+
+        - name: "[DELL] Get Spanning-Tree"
+          when: "not (harvest_connection_failed | default(false) | bool)"
+          timeout: 330
+          ansible.builtin.raw: "show spanning-tree active"
+          register: dell_stp
+          failed_when: false
+
+
+        - name: '[SESSION] Record remote failure before the next command'
+          vars:
+            session_result: '{{ dell_stp | default({}) }}'
+          block: *session_guard_tasks
+
+        - name: "[DELL] Get interface state"
+          when: not (harvest_connection_failed | default(false) | bool)
+          timeout: 330
+          ansible.builtin.raw: "show interface"
+          register: dell_interfaces
+          ignore_errors: true
+
+        - name: '[SESSION] Record remote failure before the next command'
+          vars:
+            session_result: '{{ dell_interfaces | default({}) }}'
+          block: *session_guard_tasks
+
+        - name: "[DELL] Get hardware inventory"
+          when: not (harvest_connection_failed | default(false) | bool)
+          timeout: 330
+          ansible.builtin.raw: "show inventory"
+          register: dell_inventory
+          ignore_errors: true
+
+        - name: '[SESSION] Record remote failure before the next command'
+          vars:
+            session_result: '{{ dell_inventory | default({}) }}'
+          block: *session_guard_tasks
+
+
+    - name: '[HEALTH] Capture device health in the existing device pass'
+      vars:
+        health_vendor: dell
+        health_existing_outputs: >-
+          {{ {'version': dell_raw | default({'skipped': true}),
+              'inventory': dell_inventory | default({'skipped': true})} }}
+        health_native_facts: {}
+      when:
+      - health_enabled | default(true) | bool
+      - ol_cache_scope | default(true) | bool
+      block:
+        - name: '[HEALTH] Load platform read definitions'
+          ansible.builtin.include_vars:
+            file: "{{ playbook_dir }}/../health_profiles.yml"
+            name: health_definitions
+        - name: '[HEALTH] Start this device snapshot'
+          ansible.builtin.set_fact:
+            health_records: []
+            health_captured_at: '{{ now(utc=true, fmt=''%Y-%m-%dT%H:%M:%SZ'') }}'
+            health_specs: '{{ health_definitions.health_profiles[health_vendor] }}'
+        - name: '[HEALTH] Ensure private snapshot folders before saving output'
+          ansible.builtin.file:
+            path: '{{ item }}'
+            state: directory
+            mode: '0700'
+          loop:
+          - '{{ cache_base }}/{{ inventory_hostname }}'
+          - '{{ cache_base | replace(''device_cache'', ''json_data_warehouse/device_cache'') }}/{{ inventory_hostname }}'
+          delegate_to: localhost
+          become: false
+          vars:
+            ansible_connection: local
+        - name: '[HEALTH] Read raw SSH devices through their existing master only'
+          harvest_mux_read:
+            commands: '{{ health_specs | rejectattr(''reuse'', ''defined'') | list }}'
+          register: health_mux_results
+          timeout: 180
+          when:
+          - not (harvest_connection_failed | default(false) | bool)
+        - name: '[SESSION] Record health transport failure'
+          vars:
+            session_result: '{{ health_mux_results.records | default([]) | health_mux_session_result }}'
+          block: *session_guard_tasks
+        - name: '[HEALTH] Capture version'
+          vars:
+            health_spec: '{{ health_specs | selectattr(''id'', ''equalto'', ''version'') | first }}'
+          when: '''version'' in (health_specs | map(attribute=''id'') | list)'
+          block: &health_dell_read_tasks
+            - name: '[HEALTH] Select this command result'
+              ansible.builtin.set_fact:
+                health_result: '{%- if health_spec.id in (health_existing_outputs | default({})) -%} {{ health_existing_outputs[health_spec.id] }} {%- elif health_vendor in [''fortios'',
+                  ''dell''] -%} {{ health_mux_results.records | default([]) | selectattr(''spec.id'', ''equalto'', health_spec.id) | map(attribute=''result'') | first | default({''skipped'':
+                  true}) }} {%- elif not (health_connection_state.ready | default(false) | bool) -%} {{ {''health_unavailable'': true} }} {%- else -%} {{ {''asa'': health_asa_result
+                  | default({}), ''ios'': health_ios_result | default({}), ''nxos'': health_nxos_result | default({}), ''junos'': health_junos_result | default({})}[health_vendor]
+                  }} {%- endif -%}'
+            - name: '[HEALTH] Classify this result without exposing exception text'
+              ansible.builtin.set_fact:
+                health_current: '{{ health_result | health_record(health_spec, health_captured_at) }}'
+            - name: '[HEALTH] Save valid raw output without replacing it with an error'
+              ansible.builtin.copy:
+                content: '{{ health_current.output }}'
+                dest: '{{ cache_base }}/{{ inventory_hostname }}/{{ ''version'' if health_spec.id == ''version'' else (''routing_'' if health_spec.category | default(''health'')
+                  == ''routing'' else ''health_'') ~ health_spec.id }}.txt'
+                mode: '0600'
+              register: health_saved_output
+              when:
+              - health_current.status == 'captured'
+              delegate_to: localhost
+              become: false
+              vars:
+                ansible_connection: local
+            - name: '[HEALTH] Record actual write status and source path'
+              ansible.builtin.set_fact:
+                health_records: '{{ health_records + [health_current | combine({''saved'': (health_saved_output is not failed and not (health_saved_output.skipped | default(false))),
+                  ''path'': cache_base ~ ''/'' ~ inventory_hostname ~ ''/'' ~ (''version'' if health_spec.id == ''version'' else (''routing_'' if health_spec.category | default(''health'')
+                  == ''routing'' else ''health_'') ~ health_spec.id) ~ ''.txt''})] }}'
+        - name: '[HEALTH] Capture inventory'
+          vars:
+            health_spec: '{{ health_specs | selectattr(''id'', ''equalto'', ''inventory'') | first }}'
+          when: '''inventory'' in (health_specs | map(attribute=''id'') | list)'
+          block: *health_dell_read_tasks
+        - name: '[HEALTH] Capture clock'
+          vars:
+            health_spec: '{{ health_specs | selectattr(''id'', ''equalto'', ''clock'') | first }}'
+          when: '''clock'' in (health_specs | map(attribute=''id'') | list)'
+          block: *health_dell_read_tasks
+        - name: '[HEALTH] Capture resources'
+          vars:
+            health_spec: '{{ health_specs | selectattr(''id'', ''equalto'', ''resources'') | first }}'
+          when: '''resources'' in (health_specs | map(attribute=''id'') | list)'
+          block: *health_dell_read_tasks
+        - name: '[HEALTH] Capture memory'
+          vars:
+            health_spec: '{{ health_specs | selectattr(''id'', ''equalto'', ''memory'') | first }}'
+          when: '''memory'' in (health_specs | map(attribute=''id'') | list)'
+          block: *health_dell_read_tasks
+        - name: '[HEALTH] Capture environment'
+          vars:
+            health_spec: '{{ health_specs | selectattr(''id'', ''equalto'', ''environment'') | first }}'
+          when: '''environment'' in (health_specs | map(attribute=''id'') | list)'
+          block: *health_dell_read_tasks
+        - name: '[HEALTH] Build a snapshot with explicit per-command status'
+          ansible.builtin.set_fact:
+            health_snapshot_data: '{{ health_records | health_snapshot(health_vendor, inventory_hostname, health_captured_at, health_native_facts | default({})) }}'
+        - name: '[HEALTH] Save snapshot and JSON twin'
+          ansible.builtin.copy:
+            content: '{{ health_snapshot_data | to_nice_json }}'
+            dest: '{{ item }}/system_health.json'
+            mode: '0600'
+          loop:
+          - '{{ cache_base }}/{{ inventory_hostname }}'
+          - '{{ cache_base | replace(''device_cache'', ''json_data_warehouse/device_cache'') }}/{{ inventory_hostname }}'
+          delegate_to: localhost
+          become: false
+          vars:
+            ansible_connection: local
+        - name: '[HEALTH] Build the exact files written by this snapshot'
+          ansible.builtin.set_fact:
+            health_encrypt_files: '{{ [cache_base ~ ''/'' ~ inventory_hostname ~ ''/system_health.json'', (cache_base | replace(''device_cache'', ''json_data_warehouse/device_cache''))
+              ~ ''/'' ~ inventory_hostname ~ ''/system_health.json''] + (health_records | selectattr(''saved'', ''equalto'', true) | map(attribute=''path'') | list) }}'
+        - name: '[SECURITY] Encrypt health output after remote reads'
+          when:
+          - health_encrypt_now | default(true) | bool
+          block: *health_encrypt_tasks
+        - name: '[HEALTH] Report missing required identity output'
+          ansible.builtin.fail:
+            msg: Required device identity output was not collected/saved; see encrypted system_health.json.
+          ignore_errors: true
+          when:
+          - not health_snapshot_data.required_complete
+
+    - name: "[OL] Save switch topology and legacy cache outputs"
+      when: ol_cache_scope | bool
+      block:
+        - name: "[LOCAL] Check at least one command succeeded on this host"
+          ansible.builtin.set_fact:
+            host_reached: "{{ ([dell_vlan, dell_mac, dell_lacp, dell_stp] | reject('failed') | reject('unreachable') | list | length) > 0 }}"
+
+        - name: "Ensure Dell Cache Directory"
+          delegate_to: localhost
+          vars: { ansible_connection: local }
+          ansible.builtin.file:
+            path: "{{ cache_base }}/{{ inventory_hostname }}"
+            state: directory
+            mode: '0755'
+
+        - name: "JSON Ensure Dell Cache Directory"
+          delegate_to: localhost
+          vars: { ansible_connection: local }
+          ansible.builtin.file:
+            path: "{{ cache_base | replace('device_cache', 'json_data_warehouse/device_cache') }}/{{ inventory_hostname }}"
+            state: directory
+            mode: '0755'
+
+        - name: "Save Dell Switch Cache"
+          no_log: true
+          delegate_to: localhost
+          vars: { ansible_connection: local }
+          ansible.builtin.copy:
+            content: |
+              === VLAN ===
+              {{ dell_vlan.stdout | default('') }}
+              === MAC TABLE ===
+              {{ dell_mac.stdout | default('') }}
+              === LACP / PORT-CHANNELS ===
+              {{ dell_lacp.stdout | default('') }}
+              === SPANNING-TREE ===
+              {{ dell_stp.stdout | default('') }}
+            dest: "{{ cache_base }}/{{ inventory_hostname }}/switch_topology.txt"
+          when: dell_lacp is defined and dell_lacp is not failed and dell_lacp is not unreachable and dell_mac is defined and dell_mac is not failed and dell_mac is not unreachable and dell_stp is defined and dell_stp is not failed and dell_stp is not unreachable and dell_vlan is defined and dell_vlan is not failed and dell_vlan is not unreachable
+
+        - name: "Save JSON Dell Switch Cache"
+          no_log: true
+          delegate_to: localhost
+          vars: { ansible_connection: local }
+          ansible.builtin.copy:
+            content: "{{ {'vlan': dell_vlan.stdout_lines | default([]), 'mac_table': dell_mac.stdout_lines | default([]), 'lacp': dell_lacp.stdout_lines | default([]), 'stp': dell_stp.stdout_lines | default([]) } | to_nice_json }}"
+            dest: "{{ cache_base | replace('device_cache', 'json_data_warehouse/device_cache') }}/{{ inventory_hostname }}/switch_topology.json"
+          when: dell_lacp is defined and dell_lacp is not failed and dell_lacp is not unreachable and dell_mac is defined and dell_mac is not failed and dell_mac is not unreachable and dell_stp is defined and dell_stp is not failed and dell_stp is not unreachable and dell_vlan is defined and dell_vlan is not failed and dell_vlan is not unreachable
+
+        - name: "Save Dell Meta"
+          no_log: true
+          delegate_to: localhost
+          vars: { ansible_connection: local }
+          ansible.builtin.copy:
+            content: "{{ {'hostname': inventory_hostname, 'vendor': 'dellemc.os10.os10', 'harvested_at': now(fmt='%Y-%m-%dT%H:%M:%S')} | to_nice_json }}"
+            dest: "{{ cache_base }}/{{ inventory_hostname }}/_meta.json"
+          when: host_reached | bool
+
+        - name: "Save JSON Dell Meta"
+          no_log: true
+          delegate_to: localhost
+          vars: { ansible_connection: local }
+          ansible.builtin.copy:
+            content: "{{ {'hostname': inventory_hostname, 'vendor': 'dellemc.os10.os10', 'harvested_at': now(fmt='%Y-%m-%dT%H:%M:%S')} | to_nice_json }}"
+            dest: "{{ cache_base | replace('device_cache', 'json_data_warehouse/device_cache') }}/{{ inventory_hostname }}/_meta.json"
+          when: host_reached | bool
+
+        - name: '[SAVE] interfaces'
+          vars:
+            save_file: interfaces
+            save_ok: "{{ dell_interfaces is defined and dell_interfaces is not failed and dell_interfaces is not unreachable and not (dell_interfaces.skipped | default(false)) }}"
+            save_txt: "{{ dell_interfaces.stdout | default('') }}"
+          block: *switch_cache_save
+
+        - name: '[SAVE] mac_table'
+          vars:
+            save_file: mac_table
+            save_ok: "{{ dell_mac is defined and dell_mac is not failed and dell_mac is not unreachable and not (dell_mac.skipped | default(false)) }}"
+            save_txt: "{{ dell_mac.stdout | default('') }}"
+          block: *switch_cache_save
+
+        - name: '[SAVE] inventory'
+          vars:
+            save_file: inventory
+            save_ok: "{{ dell_raw is defined and dell_raw is not failed and dell_raw is not unreachable and not (dell_raw.skipped | default(false)) }}"
+            save_txt: "{{ (dell_raw.stdout | default('')) ~ '\\n\\n' ~ (dell_inventory.stdout | default('')) }}"
+          block: *switch_cache_save
+
+    - name: "[OL] Save structured device facts"
+      when: ol_facts_scope | bool
+      block:
+        - name: "[LOCAL] Decide whether this device's data may be saved"
+          vars:
+            gather_results: "{{ [fgt_status | default({}), cisco_asa_facts | default({}), cisco_ios_facts | default({}), cisco_nxos_facts | default({}), dell_raw | default({}), junos_ver_json | default({}), junos_hw_json | default({})] }}"
+          ansible.builtin.set_fact:
+            ol_facts_ok: >-
+              {{
+                (gather_results | select('failed') | list | length == 0)
+                and (gather_results | select('unreachable') | list | length == 0)
+              }}
+
+        - name: "[LOCAL] Report devices skipped (nothing saved)"
+          ansible.builtin.debug:
+            msg: "{{ inventory_hostname }}: gather failed - nothing saved"
+          when: not ol_facts_ok | bool
+
+        - name: "Ensure Device Cache Directory Exists"
+          ansible.builtin.file:
+            path: "{{ cache_base }}/{{ inventory_hostname }}"
+            state: directory
+            mode: '0755'
+          delegate_to: localhost
+          become: false
+          vars:
+            ansible_connection: local
+          when: ol_facts_ok | bool
+          ignore_errors: yes
+
+        - name: "Ensure JSON Device Cache Directory Exists"
+          ansible.builtin.file:
+            path: "{{ cache_base | replace('device_cache', 'json_data_warehouse/device_cache') }}/{{ inventory_hostname }}"
+            state: directory
+            mode: '0755'
+          delegate_to: localhost
+          become: false
+          vars:
+            ansible_connection: local
+          when: ol_facts_ok | bool
+          ignore_errors: yes
+
+        - name: "[LOCAL] Save Structured JSON to Cache"
+          no_log: true
+          ansible.builtin.copy:
+            content: "{{ {'cisco_asa_facts': cisco_asa_facts.ansible_facts | default({}), 'cisco_ios_facts': cisco_ios_facts.ansible_facts | default({}), 'cisco_nxos_facts': cisco_nxos_facts.ansible_facts | default({}), 'dell_facts': dell_facts.ansible_facts | default({}), 'junos_ver': junos_ver_json.stdout | default([]), 'junos_hw': junos_hw_json.stdout | default([]), 'fgt_status': fgt_status.stdout_lines | default([]) } | to_nice_json }}"
+            dest: "{{ cache_base }}/{{ inventory_hostname }}/inventory_structured.json"
+          delegate_to: localhost
+          become: false
+          vars:
+            ansible_connection: local
+          when: ol_facts_ok | bool
+          ignore_errors: yes
+
+        - name: "[LOCAL] Save Structured JSON to JSON Warehouse"
+          no_log: true
+          ansible.builtin.copy:
+            content: "{{ {'cisco_asa_facts': cisco_asa_facts.ansible_facts | default({}), 'cisco_ios_facts': cisco_ios_facts.ansible_facts | default({}), 'cisco_nxos_facts': cisco_nxos_facts.ansible_facts | default({}), 'dell_facts': dell_facts.ansible_facts | default({}), 'junos_ver': junos_ver_json.stdout | default([]), 'junos_hw': junos_hw_json.stdout | default([]), 'fgt_status': fgt_status.stdout_lines | default([]) } | to_nice_json }}"
+            dest: "{{ cache_base | replace('device_cache', 'json_data_warehouse/device_cache') }}/{{ inventory_hostname }}/inventory_structured.json"
+          delegate_to: localhost
+          become: false
+          vars:
+            ansible_connection: local
+          when: ol_facts_ok | bool
+          ignore_errors: yes
+
+    - name: "[OL] Save running config outputs"
+      when: ol_cfg_do | bool
+      block:
+        - name: "[OL] Save Dell config, JSON twin, encrypt"
+          when: "(ol_out is defined) and (ol_out is not failed) and (ol_out is not unreachable) and ((ol_out.stdout | default('') | length) > 0)"
+          block:
+            - name: "[OL] Ensure config directories"
+              delegate_to: localhost
+              become: false
+              vars:
+                ansible_connection: local
+              ansible.builtin.file:
+                path: "{{ item }}"
+                state: directory
+                mode: '0755'
+              loop:
+                - "{{ ol_cfg_file | dirname }}"
+                - "{{ ol_cfg_json | dirname }}"
+                - "{{ cache_base }}/{{ inventory_hostname }}"
+
+            - name: "[OL] Write config file"
+              no_log: true
+              delegate_to: localhost
+              become: false
+              vars:
+                ansible_connection: local
+              ansible.builtin.copy:
+                content: |
+                  # ============================================================
+                  # CONFIG BACKUP: {{ inventory_hostname }}
+                  # DATE: {{ lookup('pipe', 'date +%Y-%m-%d_%H:%M:%S') }}
+                  # ============================================================
+                  {{ ol_out.stdout }}
+                dest: "{{ ol_cfg_file }}"
+                mode: '0600'
+              register: ol_cfg_write
+
+            - name: "[OL] Save raw running config for offline tools"
+              delegate_to: localhost
+              become: false
+              vars:
+                ansible_connection: local
+              ansible.builtin.copy:
+                content: "{{ ol_out.stdout }}"
+                dest: "{{ cache_base }}/{{ inventory_hostname }}/running_config.txt"
+                mode: '0600'
+              register: ol_cfg_cache_write
+
+            - name: "[OL] Write JSON twin from the file just written"
+              delegate_to: localhost
+              become: false
+              vars:
+                ansible_connection: local
+              ansible.builtin.command: >-
+                python3 {{ (playbook_dir ~ '/../../shared_utils/lab_warehouse_paths.py') | quote }} cfg2json
+                --src {{ ol_cfg_file | quote }} --dst {{ ol_cfg_json | quote }}
+              register: ol_cfg_json_write
+              changed_when: true
+
+            - name: "[OL] Encrypt config files at rest"
+              delegate_to: localhost
+              become: false
+              vars:
+                ansible_connection: local
+              environment: { ANSIBLE_VAULT_PASSWORD_FILE: "{{ lookup('env', 'LAB_ANSIBLE_VAULT_PASSWORD_FILE') | default(playbook_dir ~ '/../../../.ansible_vault-pass', true) }}" }
+              ansible.builtin.shell: |
+                printf '%s\n' {{ ol_cfg_file | quote }} {{ ol_cfg_json | quote }} | xargs -r grep -L "^\$ANSIBLE_VAULT;" | xargs -r ansible-vault encrypt --encrypt-vault-id default
+              register: ol_cfg_encrypt
+              changed_when: true
+
+            - name: "[OL] Record running config write status"
+              ansible.builtin.set_fact:
+                ol_cfg_saved: >-
+                  {{ [ol_cfg_write, ol_cfg_cache_write, ol_cfg_json_write, ol_cfg_encrypt]
+                     | reject('failed') | list | length == 4 }}
+
+        - name: "[OL] Release config text from memory"
+          ansible.builtin.set_fact:
+            ol_out: {}
+            ol_out2: {}
+
+    - name: "[SECURITY] Encrypt this device's cache files at rest"
+      delegate_to: localhost
+      become: false
+      vars:
+        ansible_connection: local
+        json_cache_base: "{{ cache_base | replace('device_cache', 'json_data_warehouse/device_cache') }}"
+      environment: { ANSIBLE_VAULT_PASSWORD_FILE: "{{ lookup('env', 'LAB_ANSIBLE_VAULT_PASSWORD_FILE') | default(playbook_dir ~ '/../../../.ansible_vault-pass', true) }}" }
+      ansible.builtin.shell: |
+        find {{ (cache_base ~ '/' ~ item) | quote }} {{ (json_cache_base ~ '/' ~ item) | quote }} -maxdepth 1 -type f \( -name '*.txt' -o -name '*.cfg' -o -name '*.json' \) -print0 2>/dev/null |
+          xargs -0 -r grep -L -Z '^\$ANSIBLE_VAULT;' | xargs -0 -r ansible-vault encrypt --encrypt-vault-id default
+      loop: "{{ [inventory_hostname] }}"
+      register: cache_encrypt_result
+
+    - name: "[SESSION] Close persistent connection after this device"
+      ansible.builtin.meta: reset_connection
+
+  post_tasks:
+    - name: "[STATUS] Record LAB_E device result"
+      ansible.builtin.set_fact:
+        lab_e_backup_complete: >-
+          {{ not (harvest_connection_failed | default(false) | bool)
+             and (health_snapshot_data.required_complete | default(true) | bool)
+             and (not (ol_cfg_do | bool) or (ol_cfg_saved | default(false) | bool))
+             and not (cache_encrypt_result | default({}) is failed) }}

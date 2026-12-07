@@ -1,0 +1,39 @@
+---
+- name: "LAB_A Fortinet - Live Packet Sniffer (HA-Aware)"
+  hosts: "{{ target_firewall }}"
+  gather_facts: no
+
+  vars_prompt:
+    - name: filter_str
+      prompt: "Enter Sniffer Filter (e.g., 'host 198.19.4.1 and port 443' or 'none')"
+      private: no
+      default: "none"
+    - name: packet_count
+      prompt: "Number of packets to capture"
+      private: no
+      default: "10"
+
+  tasks:
+    - name: "[HA] Identifying Active Master Node"
+      import_tasks: ../shared_utils/ha_logic.yml
+
+    - block:
+        - name: "[FORTINET] Executing Live Sniffer on {{ inventory_hostname }}"
+          ansible.builtin.raw: "diagnose sniffer packet any '{{ filter_str }}' 4 {{ packet_count }}"
+          register: sniffer_output
+
+        - name: "DISPLAYING CAPTURE RESULTS"
+          debug:
+            msg: |
+              ====================================================================
+              FORTINET LIVE CAPTURE: {{ inventory_hostname }}
+              FILTER: {{ filter_str }}
+              ====================================================================
+              {{ sniffer_output.stdout }}
+              ====================================================================
+
+      when: is_active_node | bool
+      rescue:
+        - name: "Logging failure"
+          debug:
+            msg: "Sniffer failed on {{ inventory_hostname }}. Verify unit state."

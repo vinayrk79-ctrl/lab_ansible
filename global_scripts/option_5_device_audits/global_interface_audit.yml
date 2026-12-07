@@ -1,0 +1,80 @@
+---
+# =============================================================================
+# GLOBAL INTERFACE AUDIT (v8.0 - DIRECT HOST TARGETING)
+# =============================================================================
+
+- name: "GLOBAL INTERFACE AUDIT"
+  hosts: "{{ target_hosts | default('all') }}"
+  gather_facts: no
+  tasks:
+    - name: "[LOCAL] Initialize Directory Structure"
+      delegate_to: localhost
+      run_once: yes
+      ansible.builtin.file:
+        path: "{{ playbook_dir }}/../../data_warehouse/audits/global_interface/encrypted/{{ 'LAB_A' if 'LAB_A' in group_names else 'LAB_B' if 'LAB_B' in group_names else 'LAB_E' if 'LAB_E' in group_names else 'LAB_C' if 'LAB_C' in group_names else 'LAB_D' if 'LAB_D' in group_names else 'MISC' }}"
+        state: directory
+
+    - name: "[FORTINET] Extract Interfaces"
+      ansible.builtin.raw: "show system interface"
+      register: forti_out
+      when: "'global_fortinet_firewalls' in group_names"
+      ignore_errors: yes
+
+    - name: "[ASA] Extract Interfaces"
+      cisco.asa.asa_command:
+        commands: "show interface ip brief"
+      register: asa_out
+      when: "'global_cisco_asa' in group_names"
+      ignore_errors: yes
+
+    - name: "[JUNIPER] Extract Interfaces"
+      ansible.netcommon.cli_command: { command: "show interfaces terse" }
+      register: junos_out
+      when: "'global_juniper_firewalls' in group_names"
+      ignore_errors: yes
+
+    - name: "[NEXUS] Extract Interfaces"
+      cisco.nxos.nxos_command:
+        commands: "show ip interface brief"
+      register: nxos_out
+      when: "'global_nexus_switches' in group_names"
+      ignore_errors: yes
+
+    - name: "[DELL] Extract Interfaces"
+      ansible.builtin.raw: "show ip interface brief | except unassigned"
+      register: dell_out
+      when: "'global_dell_switches' in group_names"
+      ignore_errors: yes
+
+    - name: "[IOS] Extract Interfaces"
+      cisco.ios.ios_command:
+        commands: "show ip interface brief"
+      register: ios_out
+      when: "'global_cisco_ios_routers' in group_names"
+      ignore_errors: yes
+
+    - name: "[LOCAL] Consolidate Memory"
+      ansible.builtin.set_fact:
+        config_out: "{{ forti_out if (forti_out.stdout is defined) else asa_out if (asa_out.stdout is defined) else junos_out if (junos_out.stdout is defined) else nxos_out if (nxos_out.stdout is defined) else dell_out if (dell_out.stdout is defined) else ios_out if (ios_out.stdout is defined) else {} }}"
+
+    - name: "[LOCAL] Write Interface Report"
+      delegate_to: localhost
+      ansible.builtin.copy:
+        content: |
+          # SITE: {{ 'LAB_A' if 'LAB_A' in group_names else 'LAB_B' if 'LAB_B' in group_names else 'LAB_E' if 'LAB_E' in group_names else 'LAB_C' if 'LAB_C' in group_names else 'LAB_D' if 'LAB_D' in group_names else 'MISC' }} | DEVICE: {{ inventory_hostname }}
+          # ------------------------------------------------------------
+          {{ config_out.stdout if config_out.stdout is string else (config_out.stdout[0] if config_out.stdout is defined else 'ERROR: Extraction failed') }}
+          
+          # ------------------------------------------------------------
+          # AUDIT TIMESTAMP: {{ lookup('pipe', 'date "+%Y-%m-%d %H:%M:%S"') }}
+          # ------------------------------------------------------------
+        dest: "{{ playbook_dir }}/../../data_warehouse/audits/global_interface/encrypted/{{ 'LAB_A' if 'LAB_A' in group_names else 'LAB_B' if 'LAB_B' in group_names else 'LAB_E' if 'LAB_E' in group_names else 'LAB_C' if 'LAB_C' in group_names else 'LAB_D' if 'LAB_D' in group_names else 'MISC' }}/{{ inventory_hostname }}_interfaces.txt"
+      when: config_out.stdout is defined
+
+    - name: "[SECURITY] Encrypt Audit Files at Rest"
+      ansible.builtin.shell: |
+        find {{ playbook_dir }}/../../data_warehouse/audits/global_interface/encrypted/{{ 'LAB_A' if 'LAB_A' in group_names else 'LAB_B' if 'LAB_B' in group_names else 'LAB_E' if 'LAB_E' in group_names else 'LAB_C' if 'LAB_C' in group_names else 'LAB_D' if 'LAB_D' in group_names else 'MISC' }} -maxdepth 1 -type f -name "{{ inventory_hostname }}_interfaces.txt" -exec sh -c 'head -n 1 "$1" | grep -q "^\$ANSIBLE_VAULT;" || ansible-vault encrypt "$1" --encrypt-vault-id default' _ {} \;
+      delegate_to: localhost
+      vars:
+        ansible_connection: local
+      ignore_errors: yes

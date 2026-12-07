@@ -1,0 +1,53 @@
+---
+- name: Network Asset Locator (IP Discovery)
+  hosts: all
+  gather_facts: no
+  vars_prompt:
+    - name: search_value
+      prompt: "Enter the IP address"
+      private: no
+
+  pre_tasks:
+    - name: Check the requested search type
+      ansible.builtin.assert:
+        that: search_type | default('ip') | lower == 'ip'
+        fail_msg: Use Trace MAC Address in the hub for MAC searches.
+
+  tasks:
+    - name: "IP SEARCH: Checking Cisco (ASA/IOS) Assets"
+      when:
+        - ansible_network_os | default('') in ['asa', 'ios', 'cisco.asa.asa', 'cisco.ios.ios']
+        - "'edge' not in group_names"
+      ansible.netcommon.cli_command:
+        command: "show run | include {{ search_value }}"
+      register: cisco_ip_config
+
+    - name: "IP SEARCH: Checking Cisco ARP State"
+      when:
+        - ansible_network_os | default('') in ['asa', 'ios', 'cisco.asa.asa', 'cisco.ios.ios']
+        - "'edge' not in group_names"
+      ansible.netcommon.cli_command:
+        command: "show arp | include {{ search_value }}"
+      register: cisco_ip_arp
+
+    - name: "IP SEARCH: Checking Fortinet Firewalls"
+      when:
+        - ansible_network_os | default('') == 'fortinet.fortios.fortios'
+      ansible.netcommon.cli_command:
+        command: "diagnose ip address list | grep {{ search_value }}"
+      register: fortinet_ip_output
+
+    - name: "IP SEARCH: Checking Juniper Firewalls"
+      when:
+        - ansible_network_os | default('') == 'junipernetworks.junos.junos'
+      ansible.netcommon.cli_command:
+        command: "show configuration | display set | match {{ search_value }}"
+      register: juniper_ip_config
+
+    - name: "FOUND: IP Location Result"
+      debug:
+        msg: 
+          - "DEVICE: {{ inventory_hostname }}"
+          - "CONFIG: {{ cisco_ip_config.stdout | default('N/A') }}"
+          - "ARP/STATE: {{ cisco_ip_arp.stdout | default(fortinet_ip_output.stdout | default(juniper_ip_config.stdout | default('N/A'))) }}"
+      when: (cisco_ip_config.stdout | default('') != '') or (cisco_ip_arp.stdout | default('') != '') or (fortinet_ip_output.stdout | default('') != '') or (juniper_ip_config.stdout | default('') != '')

@@ -1,0 +1,27 @@
+# 🧠 UNIFIED HA DISPATCHER (v10.7 - GLOBAL EDITION)
+# Automatically selects the correct logic based on the firewall vendor.
+# Defaults to YES for non-firewall devices (Switches, Routers, Linux).
+
+- name: "[HA] Get Cisco State"
+  when: (ansible_network_os | default('')) == 'asa'
+  import_tasks: lab_hub_ha_logic_cisco.yml
+
+- name: "[HA] Get Fortinet State"
+  when: (ansible_network_os | default('')) == 'fortios'
+  import_tasks: lab_hub_ha_logic_fortinet.yml
+
+- name: "[HA] Evaluating Node Role"
+  set_fact:
+    is_active_node: >-
+      {%- if (ansible_network_os | default('')) == 'asa' -%}
+        {{ is_active_node_asa | default('NO') }}
+      {%- elif (ansible_network_os | default('')) == 'fortios' -%}
+        {{ is_active_node_fgt | default('NO') }}
+      {%- else -%}
+        YES
+      {%- endif -%}
+
+- name: "--- HA STATUS REPORT ---"
+  debug:
+    msg: "FIREWALL: {{ inventory_hostname }} | ROLE: {{ 'ACTIVE MASTER' if is_active_node == 'YES' else 'STANDBY NODE' }}"
+  when: (ansible_network_os | default('')) in ['asa', 'fortios']

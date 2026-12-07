@@ -1,0 +1,21 @@
+# 🧠 HARDWARE DNA MATCH - FORTINET HA (v10.7)
+# Standardized across all FortiOS versions. Matches Hardware Serial vs Cluster Primary.
+
+- name: "[HA] Extracting Local Serial"
+  ansible.builtin.raw: "get system status"
+  register: local_stat_fgt
+  ignore_errors: yes
+
+- name: "[HA] Extracting Master Serial"
+  ansible.builtin.raw: "get system ha status | grep -i 'Primary:'"
+  register: cluster_stat_fgt
+  ignore_errors: yes
+
+- name: "[HA] Analyzing DNA Match"
+  set_fact:
+    is_active_node_fgt: >-
+      {%- set s1 = (local_stat_fgt.stdout | default('')) | string | upper -%}
+      {%- set s2 = (cluster_stat_fgt.stdout | default('')) | string | upper -%}
+      {%- set local_sn = s1 | regex_findall('FG[A-Z0-9]{10,}') | first | default('SN1_ERR') -%}
+      {%- set master_sn = s2 | regex_findall('FG[A-Z0-9]{10,}') | first | default('SN2_ERR') -%}
+      {{- 'YES' if (local_sn == master_sn and local_sn != 'SN1_ERR') or 'HA IS NOT ENABLED' in s2 or s2 == '' else 'NO' -}}

@@ -1,0 +1,81 @@
+---
+# =============================================================================
+# LAB HUB - FIREWALL INVENTORY AUDIT (v1.0)
+# Purpose: Gathers Device Model and OS Version from all Firewalls (Multi-Vendor)
+# =============================================================================
+
+- name: "[AUDIT] Gathering Firewall Hardware & Software Details"
+  hosts: "{{ target_hosts | default('firewalls') }}"
+  gather_facts: no
+  tasks:
+    - name: "[HA] Ensuring State Variables"
+      set_fact:
+        is_active_node: true
+        fw_model: "Unknown"
+        fw_version: "Unknown"
+
+    - name: "[HA] Initializing Role"
+      import_tasks: ../shared_utils/ha_logic.yml
+      ignore_errors: yes
+
+    # --- CISCO ASA GATHERING ---
+    - name: "[GATHER] Cisco ASA Details"
+      cisco.asa.asa_command:
+        commands: ["show version"]
+      register: asa_out
+      when: ansible_network_os == 'asa'
+
+    - name: "[PARSE] Cisco ASA Model & Version"
+      set_fact:
+        fw_model: "{{ (asa_out.stdout[0] | regex_findall('Hardware:\\s+([\\w-]+)') | first) | default('ASA') }}"
+        fw_version: "{{ (asa_out.stdout[0] | regex_findall('Software Version\\s+(\\S+)') | first) | default('Unknown') }}"
+      when: 
+        - ansible_network_os == 'asa'
+        - asa_out.stdout is defined
+        - asa_out.stdout[0] is defined
+
+    # --- FORTINET GATHERING ---
+    - name: "[GATHER] Fortinet Details"
+      ansible.builtin.raw: "get system status"
+      register: forti_out
+      when: ansible_network_os == 'fortios'
+
+    - name: "[PARSE] Fortinet Model & Version"
+      set_fact:
+        fw_model: "{{ (forti_out.stdout | regex_findall('Version:\\s+(\\S+)') | first) | default('FortiGate') }}"
+        fw_version: "{{ (forti_out.stdout | regex_findall('v(\\d+\\.\\d+\\.\\d+)') | first) | default('Unknown') }}"
+      when: 
+        - ansible_network_os == 'fortios'
+        - forti_out.stdout is defined
+
+    # --- AGGREGATION (LOCAL HOST FACTS) ---
+    - name: "[STATE] Saving Audit Record"
+      set_fact:
+        audit_record:
+          host: "{{ inventory_hostname }}"
+          model: "{{ fw_model | default('Unknown') }}"
+          version: "{{ fw_version | default('Unknown') }}"
+          role: "{{ 'ACTIVE' if is_active_node else 'STANDBY' }}"
+
+# -----------------------------------------------------------------------------
+# REPORTING STAGE
+# -----------------------------------------------------------------------------
+- name: "[REPORT] Final Inventory Summary"
+  hosts: localhost
+  gather_facts: no
+  tasks:
+    - name: "--- FIREWALL INVENTORY REPORT ---"
+      debug:
+        msg: |
+          ====================================================
+          LAB NETWORKS - GLOBAL FIREWALL ESTATE AUDIT
+          ====================================================
+          {{ '%-20s' | format('HOSTNAME') }} | {{ '%-15s' | format('MODEL') }} | {{ '%-12s' | format('VERSION') }} | {{ '%-10s' | format('HA ROLE') }}
+          ----------------------------------------------------
+          {% for h in groups['all'] %}
+          {% if hostvars[h] is defined and hostvars[h]['audit_record'] is defined %}
+          {% set item = hostvars[h]['audit_record'] %}
+          {{ '%-20s' | format(item.host) }} | {{ '%-15s' | format(item.model) }} | {{ '%-12s' | format(item.version) }} | {{ '%-10s' | format(item.role) }}
+          {% endif %}
+          {% endfor %}
+          ====================================================

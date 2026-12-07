@@ -1,0 +1,1037 @@
+---
+# ONE-LOGIN collector: facts + running config + device cache in ONE play per device OS (one login per device).
+# Run through collector/run_onelogin.sh. Maintained by hand from here on.
+
+- name: "ONE-LOGIN GATHER: Cisco ASA Firewalls"
+  hosts: "global_cisco_asa:&{{ target_hosts | default('all') }}:!lab-device-014:!harvest_unreachable:!LAB_E"
+  gather_facts: no
+  no_log: true
+  module_defaults:
+    ansible.builtin.copy:
+      mode: '0600'
+  serial: "{{ harvest_max_inflight | default(2) | int }}"
+  ignore_errors: true
+  ignore_unreachable: true
+  strategy: free
+  vars:
+    wh_root: "{{ lookup('ansible.builtin.env', 'LAB_ANSIBLE_WAREHOUSE') | default(playbook_dir ~ '/../../../data_warehouse', true) }}"
+    ol_site: "{{ 'LAB_A' if 'LAB_A' in group_names else 'LAB_B' if 'LAB_B' in group_names else 'LAB_C' if 'LAB_C' in group_names else 'LAB_D' if 'LAB_D' in group_names else 'MISC' }}"
+    ol_type: firewalls
+    ansible_connection: network_cli
+    ansible_network_os: asa
+    ansible_ssh_common_args: "-o KexAlgorithms=+diffie-hellman-group1-sha1,diffie-hellman-group14-sha1 -o HostKeyAlgorithms=+ssh-rsa -o PubkeyAuthentication=no -o PreferredAuthentications=password,keyboard-interactive"
+    ansible_command_timeout: 300
+    ansible_connect_timeout: 30
+    ansible_network_cli_retries: 0
+    cache_base: "{{ wh_root }}/device_cache/encrypted"
+  tasks:
+    - name: "[OL] Which parts apply to this host (facts / running config / cache), from the old scopes"
+      ansible.builtin.set_fact:
+        ol_facts_scope: "{{ inventory_hostname in query('ansible.builtin.inventory_hostnames', 'all:!EDGE_LAB_A*:!EDGE_LAB_B*:!EDGE_LAB_C*:!EDGE_LAB_D*:!LAB_E:!lab-device-014') }}"
+        ol_cfg_scope: "{{ (config_enabled | default(true) | bool) and (inventory_hostname in query('ansible.builtin.inventory_hostnames', 'all:!EDGE_LAB_A*:!EDGE_LAB_B*:!EDGE_LAB_C*:!EDGE_LAB_D*:!LAB_E*')) }}"
+        ol_cache_scope: "{{ inventory_hostname in query('ansible.builtin.inventory_hostnames', 'global_cisco_asa:!LAB_E:!lab-device-014:&all') }}"
+        ol_cfg_file: "{{ wh_root }}/running_configs/encrypted/{{ ol_site }}/{{ ol_type }}/{{ inventory_hostname }}.cfg"
+        ol_cfg_json: "{{ wh_root }}/json_data_warehouse/running_configs/encrypted/{{ ol_site }}/{{ ol_type }}/{{ inventory_hostname }}.json"
+
+    - name: "[TRACK] Record that this host was attempted"
+      no_log: true
+      delegate_to: localhost
+      become: false
+      vars:
+        ansible_connection: local
+      ansible.builtin.copy:
+        content: "{{ group_names | join(',') }}"
+        dest: "{{ harvest_attempts_dir | default(wh_root ~ '/device_cache/.harvest_attempts') }}/{{ inventory_hostname }}"
+        mode: '0600'
+      when: ol_cache_scope | bool
+      changed_when: false
+
+    - name: "[OL] Stat existing running-config file"
+      delegate_to: localhost
+      become: false
+      vars:
+        ansible_connection: local
+      ansible.builtin.stat:
+        path: "{{ ol_cfg_file }}"
+        get_checksum: false
+      register: ol_cfg_stat
+      when: ol_cfg_scope | bool
+
+    - name: "[OL] Decide whether to pull the running config now"
+      ansible.builtin.set_fact:
+        ol_cfg_do: "{{ (ol_cfg_scope | bool) and ((force_config | default(false) | bool) or (not (ol_cfg_stat.stat.exists | default(false))) or (((lookup('pipe', 'date +%s') | int) - (ol_cfg_stat.stat.mtime | default(0) | int)) > ((config_max_age_h | default(24) | float) * 3600))) }}"
+
+    - name: "[OL] Structured device facts (same session as the cache commands)"
+      when: ol_facts_scope | bool
+      block:
+        - name: "[CISCO ASA] Get Native Facts"
+          timeout: 330
+          cisco.asa.asa_facts:
+            gather_subset: all
+          register: cisco_asa_facts
+          when:
+            - "not (harvest_connection_failed | default(false) | bool)"
+          vars:
+            ansible_connection: network_cli
+            ansible_network_os: cisco.asa.asa
+          ignore_errors: yes
+
+
+        - name: '[SESSION] Record remote failure before the next command'
+          vars:
+            session_result: '{{ cisco_asa_facts | default({}) }}'
+          block: &session_guard_tasks
+            - name: '[SESSION] Remember remote failure'
+              no_log: true
+              ansible.builtin.set_fact:
+                harvest_connection_failed: |-
+                  {{ (harvest_connection_failed | default(false) | bool)
+                     or (session_result is failed)
+                     or (session_result is unreachable)
+                     or ((session_result.results | default([]) | select('unreachable') | list | length) > 0)
+                     or ((session_result.rc | default(0) | int) != 0)
+                     or ((session_result.msg | default('') | string |
+                          regex_search('(?i)authentication|permission denied|timed? out|timeout|connection (?:closed|reset|refused)|unable to connect')) is not none)
+                     or ((session_result.results | default([]) | selectattr('msg', 'defined') |
+                          map(attribute='msg') | join(' ') |
+                          regex_search('(?i)authentication|permission denied|timed? out|timeout|connection (?:closed|reset|refused)|unable to connect')) is not none) }}
+              when: not (session_result.skipped | default(false) | bool)
+            - name: '[SESSION] Report that further remote work is stopped'
+              when:
+              - not (session_result.skipped | default(false) | bool)
+              - harvest_connection_failed | default(false) | bool
+              - not (harvest_connection_failure_reported | default(false) | bool)
+              block:
+                - name: '[SESSION] Record first connection failure in audit'
+                  ansible.builtin.fail:
+                    msg: Remote work stopped for this host after a failed command or connection.
+                  ignore_errors: true
+                - name: '[SESSION] Remember that the failure was reported'
+                  ansible.builtin.set_fact:
+                    harvest_connection_failure_reported: true
+
+    - name: "[OL] CONFIG: ASA (same session as the cache commands)"
+      when:
+        - ol_cfg_do | bool
+      block:
+        - name: "[ASA] Extract Configuration"
+          when: "not (harvest_connection_failed | default(false) | bool)"
+          timeout: 330
+          no_log: true
+          cisco.asa.asa_command:
+            commands: ["show running-config"]
+          become: yes
+          become_method: enable
+          vars:
+            ansible_command_timeout: 120
+          register: ol_out
+          ignore_errors: yes
+
+
+        - name: '[SESSION] Record remote failure before the next command'
+          vars:
+            session_result: '{{ ol_out | default({}) }}'
+          block: *session_guard_tasks
+
+    - name: "[OL] CACHE: original cache commands and saves (same session)"
+      when: ol_cache_scope | bool
+      block:
+        - name: "[LOCAL] Check cached interface config age"
+          ansible.builtin.stat:
+            path: "{{ cache_base }}/{{ inventory_hostname }}/interfaces_cfg.txt"
+          register: ol_ifcfg_stat
+          delegate_to: localhost
+          become: false
+          vars:
+            ansible_connection: local
+
+        - name: "[LOCAL] Determine config need"
+          ansible.builtin.set_fact:
+            needs_config: "{{ not (ol_ifcfg_stat.stat.exists | default(false)) or (lookup('pipe', 'date +%s') | int) - (ol_ifcfg_stat.stat.mtime | default(0) | int) > 86400 }}"
+
+        - name: "[ASA] Get interface IP"
+          when: "not (harvest_connection_failed | default(false) | bool)"
+          timeout: 330
+          cisco.asa.asa_command: { commands: ["show ip address"] }
+          become: yes
+          become_method: enable
+          register: asa_iface_ip
+          failed_when: false
+
+
+        - name: '[SESSION] Record remote failure before the next command'
+          vars:
+            session_result: '{{ asa_iface_ip | default({}) }}'
+          block: *session_guard_tasks
+
+        - name: "[ASA] Get detailed interface state"
+          when: not (harvest_connection_failed | default(false) | bool)
+          timeout: 330
+          cisco.asa.asa_command: { commands: ["show interface"] }
+          become: yes
+          become_method: enable
+          register: asa_iface_detail
+          ignore_errors: true
+
+        - name: '[SESSION] Record remote failure before the next command'
+          vars:
+            session_result: '{{ asa_iface_detail | default({}) }}'
+          block: *session_guard_tasks
+
+        - name: "[ASA] Get interface config"
+          timeout: 330
+          cisco.asa.asa_command: { commands: ["show running-config interface | include address"] }
+          become: yes
+          become_method: enable
+          register: asa_iface_cfg
+          when:
+            - "needs_config"
+            - "not (harvest_connection_failed | default(false) | bool)"
+          failed_when: false
+
+
+        - name: '[SESSION] Record remote failure before the next command'
+          vars:
+            session_result: '{{ asa_iface_cfg | default({}) }}'
+          block: *session_guard_tasks
+
+        - name: "[ASA] Get routing table"
+          when: "not (harvest_connection_failed | default(false) | bool)"
+          timeout: 330
+          cisco.asa.asa_command: { commands: ["show route"] }
+          become: yes
+          become_method: enable
+          register: asa_route_rib
+          failed_when: false
+
+
+        - name: '[SESSION] Record remote failure before the next command'
+          vars:
+            session_result: '{{ asa_route_rib | default({}) }}'
+          block: *session_guard_tasks
+
+        - name: "[ASA] Get static routes"
+          timeout: 330
+          cisco.asa.asa_command: { commands: ["show running-config route"] }
+          become: yes
+          become_method: enable
+          register: asa_route_cfg
+          when:
+            - "needs_config"
+            - "not (harvest_connection_failed | default(false) | bool)"
+          failed_when: false
+
+
+        - name: '[SESSION] Record remote failure before the next command'
+          vars:
+            session_result: '{{ asa_route_cfg | default({}) }}'
+          block: *session_guard_tasks
+
+        - name: "[ASA] Get VPN details"
+          when: "not (harvest_connection_failed | default(false) | bool)"
+          timeout: 330
+          cisco.asa.asa_command: { commands: ["show crypto ipsec sa detail"] }
+          become: yes
+          become_method: enable
+          register: asa_vpn_detail
+          failed_when: false
+
+
+        - name: '[SESSION] Record remote failure before the next command'
+          vars:
+            session_result: '{{ asa_vpn_detail | default({}) }}'
+          block: *session_guard_tasks
+
+        - name: "[ASA] Get VPN config"
+          timeout: 330
+          cisco.asa.asa_command: { commands: ["show running-config crypto"] }
+          become: yes
+          become_method: enable
+          register: asa_vpn_cfg
+          when:
+            - "needs_config"
+            - "not (harvest_connection_failed | default(false) | bool)"
+          failed_when: false
+
+
+        - name: '[SESSION] Record remote failure before the next command'
+          vars:
+            session_result: '{{ asa_vpn_cfg | default({}) }}'
+          block: *session_guard_tasks
+
+        - name: "[ASA] Get ARP"
+          when: "not (harvest_connection_failed | default(false) | bool)"
+          timeout: 330
+          cisco.asa.asa_command: { commands: ["show arp"] }
+          become: yes
+          become_method: enable
+          register: asa_arp
+          failed_when: false
+
+
+        - name: '[SESSION] Record remote failure before the next command'
+          vars:
+            session_result: '{{ asa_arp | default({}) }}'
+          block: *session_guard_tasks
+
+        - name: "[ASA] Get NAT"
+          when: "not (harvest_connection_failed | default(false) | bool)"
+          timeout: 330
+          cisco.asa.asa_command: { commands: ["show nat detail"] }
+          become: yes
+          become_method: enable
+          register: asa_nat
+          failed_when: false
+
+
+        - name: '[SESSION] Record remote failure before the next command'
+          vars:
+            session_result: '{{ asa_nat | default({}) }}'
+          block: *session_guard_tasks
+
+        - name: "[ASA] Get xlate count (guards the full dump)"
+          when: "not (harvest_connection_failed | default(false) | bool)"
+          timeout: 330
+          cisco.asa.asa_command: { commands: ["show xlate count"] }
+          become: yes
+          become_method: enable
+          register: asa_xlate_count
+          failed_when: false
+
+
+        - name: '[SESSION] Record remote failure before the next command'
+          vars:
+            session_result: '{{ asa_xlate_count | default({}) }}'
+          block: *session_guard_tasks
+
+        - name: "[LOCAL] Parse ASA xlate count (-1 = unknown, dump skipped)"
+          ansible.builtin.set_fact:
+            asa_xlate_n: "{{ (asa_xlate_count.stdout | default([''], true) | join(' ') | regex_findall('([0-9]+) in use') | first | default(-1)) | int }}"
+
+        - name: "[ASA] Get xlate table (static / PAT translations)"
+          timeout: 330
+          cisco.asa.asa_command: { commands: ["show xlate"] }
+          become: yes
+          become_method: enable
+          register: asa_xlate
+          failed_when: false
+          when:
+            - "(asa_xlate_n | int) >= 0 and (asa_xlate_n | int) <= (conn_fetch_max | default(300000) | int)"
+            - "not (harvest_connection_failed | default(false) | bool)"
+
+
+        - name: '[SESSION] Record remote failure before the next command'
+          vars:
+            session_result: '{{ asa_xlate | default({}) }}'
+          block: *session_guard_tasks
+
+        - name: "[ASA] Get AnyConnect Sessions"
+          when: "not (harvest_connection_failed | default(false) | bool)"
+          timeout: 330
+          cisco.asa.asa_command: { commands: ["show vpn-sessiondb anyconnect"] }
+          become: yes
+          become_method: enable
+          register: asa_anyconnect
+          failed_when: false
+
+
+        - name: '[SESSION] Record remote failure before the next command'
+          vars:
+            session_result: '{{ asa_anyconnect | default({}) }}'
+          block: *session_guard_tasks
+
+        - name: "[ASA] Get Access List"
+          when: "not (harvest_connection_failed | default(false) | bool)"
+          timeout: 330
+          cisco.asa.asa_command: { commands: ["show access-list"] }
+          become: yes
+          become_method: enable
+          register: asa_acl
+          failed_when: false
+
+
+        - name: '[SESSION] Record remote failure before the next command'
+          vars:
+            session_result: '{{ asa_acl | default({}) }}'
+          block: *session_guard_tasks
+
+        - name: "[ASA] Get Object Group"
+          when: "not (harvest_connection_failed | default(false) | bool)"
+          timeout: 330
+          cisco.asa.asa_command: { commands: ["show run object-group"] }
+          become: yes
+          become_method: enable
+          register: asa_obj_group
+          failed_when: false
+
+
+        - name: '[SESSION] Record remote failure before the next command'
+          vars:
+            session_result: '{{ asa_obj_group | default({}) }}'
+          block: *session_guard_tasks
+
+        - name: "[ASA] Get Object"
+          when: "not (harvest_connection_failed | default(false) | bool)"
+          timeout: 330
+          cisco.asa.asa_command: { commands: ["show run object"] }
+          become: yes
+          become_method: enable
+          register: asa_obj
+          failed_when: false
+
+
+        - name: '[SESSION] Record remote failure before the next command'
+          vars:
+            session_result: '{{ asa_obj | default({}) }}'
+          block: *session_guard_tasks
+
+        - name: "[LOCAL] Select inventory aliases whose ASA peer is read through failover"
+          ansible.builtin.set_fact:
+            mate_pull: "{{ inventory_hostname in ['lab-device-013', 'lab-device-160'] }}"
+
+        - name: "[ASA] Get local HA role for mate pull"
+          timeout: 330
+          cisco.asa.asa_command: { commands: ["show failover"] }
+          become: yes
+          become_method: enable
+          register: asa_local_failover
+          failed_when: false
+          when:
+            - "mate_pull | bool"
+            - "not (harvest_connection_failed | default(false) | bool)"
+
+        - name: '[SESSION] Record remote failure before the next command'
+          vars:
+            session_result: '{{ asa_local_failover | default({}) }}'
+          block: *session_guard_tasks
+
+        - name: "[LOCAL] Flag ASA units with a ready failover peer"
+          ansible.builtin.set_fact:
+            asa_mate_ok: "{{ mate_pull | bool and (asa_local_failover | default({}) | asa_mate_ready) }}"
+
+        - name: "[LOCAL] Define mate state commands and output files"
+          when: asa_mate_ok | bool
+          ansible.builtin.set_fact:
+            asa_mate_map:
+              - { cmd: "failover exec mate show failover", file: "ha_state" }
+              - { cmd: "failover exec mate show interface ip brief", file: "interfaces_ip_brief" }
+              - { cmd: "failover exec mate show ip address", file: "interfaces_state" }
+              - { cmd: "failover exec mate show route", file: "routing_state" }
+              - { cmd: "failover exec mate show arp", file: "arp" }
+              - { cmd: "failover exec mate show access-list", file: "acl_state" }
+              - { cmd: "failover exec mate show nat detail", file: "nat" }
+              - { cmd: "failover exec mate show version", file: "version" }
+
+        - name: "[ASA] Get mate state (failover exec mate)"
+          timeout: 330
+          cisco.asa.asa_command: { commands: ["{{ item.cmd }}"] }
+          loop: "{{ asa_mate_map | default([]) }}"
+          become: yes
+          become_method: enable
+          register: asa_mate
+          failed_when: false
+          when:
+            - "asa_mate_ok | bool"
+            - "not (harvest_connection_failed | default(false) | bool)"
+
+        - name: '[SESSION] Record remote failure before the next command'
+          vars:
+            session_result: '{{ asa_mate | default({}) }}'
+          block: *session_guard_tasks
+
+        - name: '[HEALTH] Capture device health in the existing device pass'
+          vars:
+            health_vendor: asa
+            health_encrypt_now: false
+            health_existing_outputs: "{{ {'ha': asa_local_failover} if asa_local_failover.stdout is defined else {} }}"
+            health_native_facts: '{{ cisco_asa_facts.ansible_facts | default({}) }}'
+          when:
+          - health_enabled | default(true) | bool
+          - ol_cache_scope | default(true) | bool
+          block:
+            - name: '[HEALTH] Load platform read definitions'
+              ansible.builtin.include_vars:
+                file: "{{ playbook_dir }}/../health_profiles.yml"
+                name: health_definitions
+            - name: '[HEALTH] Start this device snapshot'
+              ansible.builtin.set_fact:
+                health_records: []
+                health_captured_at: '{{ now(utc=true, fmt=''%Y-%m-%dT%H:%M:%SZ'') }}'
+                health_specs: '{{ health_definitions.health_profiles[health_vendor] + (health_definitions.routing_profiles | default({})).get(health_vendor, []) }}'
+            - name: '[HEALTH] Ensure private snapshot folders before saving output'
+              ansible.builtin.file:
+                path: '{{ item }}'
+                state: directory
+                mode: '0700'
+              loop:
+              - '{{ cache_base }}/{{ inventory_hostname }}'
+              - '{{ cache_base | replace(''device_cache'', ''json_data_warehouse/device_cache'') }}/{{ inventory_hostname }}'
+              delegate_to: localhost
+              become: false
+              vars:
+                ansible_connection: local
+            - name: '[SESSION] Record health transport failure'
+              vars:
+                session_result: '{{ health_mux_results.records | default([]) | health_mux_session_result }}'
+              block: *session_guard_tasks
+            - name: '[HEALTH] Capture version'
+              vars:
+                health_spec: '{{ health_specs | selectattr(''id'', ''equalto'', ''version'') | first }}'
+              when: '''version'' in (health_specs | map(attribute=''id'') | list)'
+              block: &health_asa_read_tasks
+                - name: '[HEALTH] Require an existing persistent connection before another read'
+                  harvest_connection_ready: {}
+                  register: health_connection_state
+                  timeout: 5
+                - name: '[SESSION] Stop remote work if the existing connection has expired'
+                  vars:
+                    session_result: '{{ {''health_unavailable'': true} | health_session_result }}'
+                  when:
+                  - not (health_connection_state.ready | default(false) | bool)
+                  - health_spec.id not in (health_existing_outputs | default({}))
+                  block: *session_guard_tasks
+                - name: '[HEALTH] Read ASA snapshot command'
+                  harvest_existing_command:
+                    module: cisco.asa.asa_command
+                    read_id: '{{ health_spec.id }}'
+                    socket_path: '{{ health_connection_state.socket_path | default(none) }}'
+                    commands:
+                    - '{{ health_spec.command }}'
+                  register: health_asa_result
+                  become: false
+                  timeout: 35
+                  failed_when: false
+                  vars:
+                    ansible_command_timeout: 20
+                    harvest_optional_read: true
+                  when:
+                  - health_connection_state.ready | default(false) | bool
+                  - health_spec.id not in (health_existing_outputs | default({}))
+                  - not (harvest_connection_failed | default(false) | bool)
+                - name: '[SESSION] Record health transport failure'
+                  vars:
+                    session_result: '{{ health_asa_result | default({}) | health_session_result }}'
+                  block: *session_guard_tasks
+                - name: '[HEALTH] Select this command result'
+                  ansible.builtin.set_fact:
+                    health_result: '{%- if health_spec.id in (health_existing_outputs | default({})) -%} {{ health_existing_outputs[health_spec.id] }} {%- elif health_vendor in [''fortios'',
+                      ''dell''] -%} {{ health_mux_results.records | default([]) | selectattr(''spec.id'', ''equalto'', health_spec.id) | map(attribute=''result'') | first | default({''skipped'':
+                      true}) }} {%- elif not (health_connection_state.ready | default(false) | bool) -%} {{ {''health_unavailable'': true} }} {%- else -%} {{ {''asa'': health_asa_result
+                      | default({}), ''ios'': health_ios_result | default({}), ''nxos'': health_nxos_result | default({}), ''junos'': health_junos_result | default({})}[health_vendor]
+                      }} {%- endif -%}'
+                - name: '[HEALTH] Classify this result without exposing exception text'
+                  ansible.builtin.set_fact:
+                    health_current: '{{ health_result | health_record(health_spec, health_captured_at) }}'
+                - name: '[HEALTH] Save valid raw output without replacing it with an error'
+                  ansible.builtin.copy:
+                    content: '{{ health_current.output }}'
+                    dest: '{{ cache_base }}/{{ inventory_hostname }}/{{ ''version'' if health_spec.id == ''version'' else (''routing_'' if health_spec.category | default(''health'')
+                      == ''routing'' else ''health_'') ~ health_spec.id }}.txt'
+                    mode: '0600'
+                  register: health_saved_output
+                  when:
+                  - health_current.status == 'captured'
+                  delegate_to: localhost
+                  become: false
+                  vars:
+                    ansible_connection: local
+                - name: '[HEALTH] Record actual write status and source path'
+                  ansible.builtin.set_fact:
+                    health_records: '{{ health_records + [health_current | combine({''saved'': (health_saved_output is not failed and not (health_saved_output.skipped | default(false))),
+                      ''path'': cache_base ~ ''/'' ~ inventory_hostname ~ ''/'' ~ (''version'' if health_spec.id == ''version'' else (''routing_'' if health_spec.category | default(''health'')
+                      == ''routing'' else ''health_'') ~ health_spec.id) ~ ''.txt''})] }}'
+            - name: '[HEALTH] Capture cpu'
+              vars:
+                health_spec: '{{ health_specs | selectattr(''id'', ''equalto'', ''cpu'') | first }}'
+              when: '''cpu'' in (health_specs | map(attribute=''id'') | list)'
+              block: *health_asa_read_tasks
+            - name: '[HEALTH] Capture clock'
+              vars:
+                health_spec: '{{ health_specs | selectattr(''id'', ''equalto'', ''clock'') | first }}'
+              when: '''clock'' in (health_specs | map(attribute=''id'') | list)'
+              block: *health_asa_read_tasks
+            - name: '[HEALTH] Capture ntp'
+              vars:
+                health_spec: '{{ health_specs | selectattr(''id'', ''equalto'', ''ntp'') | first }}'
+              when: '''ntp'' in (health_specs | map(attribute=''id'') | list)'
+              block: *health_asa_read_tasks
+            - name: '[HEALTH] Capture ha'
+              vars:
+                health_spec: '{{ health_specs | selectattr(''id'', ''equalto'', ''ha'') | first }}'
+              when: '''ha'' in (health_specs | map(attribute=''id'') | list)'
+              block: *health_asa_read_tasks
+            - name: '[HEALTH] Capture ospf_status'
+              vars:
+                health_spec: '{{ health_specs | selectattr(''id'', ''equalto'', ''ospf_status'') | first }}'
+              when: '''ospf_status'' in (health_specs | map(attribute=''id'') | list)'
+              block: *health_asa_read_tasks
+            - name: '[HEALTH] Capture ospf_neighbors'
+              vars:
+                health_spec: '{{ health_specs | selectattr(''id'', ''equalto'', ''ospf_neighbors'') | first }}'
+              when: '''ospf_neighbors'' in (health_specs | map(attribute=''id'') | list)'
+              block: *health_asa_read_tasks
+            - name: '[HEALTH] Capture bgp_summary'
+              vars:
+                health_spec: '{{ health_specs | selectattr(''id'', ''equalto'', ''bgp_summary'') | first }}'
+              when: '''bgp_summary'' in (health_specs | map(attribute=''id'') | list)'
+              block: *health_asa_read_tasks
+            - name: '[HEALTH] Capture rip_database'
+              vars:
+                health_spec: '{{ health_specs | selectattr(''id'', ''equalto'', ''rip_database'') | first }}'
+              when: '''rip_database'' in (health_specs | map(attribute=''id'') | list)'
+              block: *health_asa_read_tasks
+            - name: '[HEALTH] Build a snapshot with explicit per-command status'
+              ansible.builtin.set_fact:
+                health_snapshot_data: '{{ health_records | health_snapshot(health_vendor, inventory_hostname, health_captured_at, health_native_facts | default({})) }}'
+            - name: '[HEALTH] Save snapshot and JSON twin'
+              ansible.builtin.copy:
+                content: '{{ health_snapshot_data | to_nice_json }}'
+                dest: '{{ item }}/system_health.json'
+                mode: '0600'
+              loop:
+              - '{{ cache_base }}/{{ inventory_hostname }}'
+              - '{{ cache_base | replace(''device_cache'', ''json_data_warehouse/device_cache'') }}/{{ inventory_hostname }}'
+              delegate_to: localhost
+              become: false
+              vars:
+                ansible_connection: local
+            - name: '[HEALTH] Build the exact files written by this snapshot'
+              ansible.builtin.set_fact:
+                health_encrypt_files: '{{ [cache_base ~ ''/'' ~ inventory_hostname ~ ''/system_health.json'', (cache_base | replace(''device_cache'', ''json_data_warehouse/device_cache''))
+                  ~ ''/'' ~ inventory_hostname ~ ''/system_health.json''] + (health_records | selectattr(''saved'', ''equalto'', true) | map(attribute=''path'') | list) }}'
+            - name: '[SECURITY] Encrypt health output after remote reads'
+              when:
+              - health_encrypt_now | default(true) | bool
+              block: &health_encrypt_tasks
+                - name: '[SECURITY] Encrypt this device health snapshot'
+                  ansible.builtin.command:
+                    argv: '{{ [''ansible-vault'', ''encrypt'', ''--encrypt-vault-id'', ''default''] + health_encrypt_files }}'
+                  environment:
+                    ANSIBLE_VAULT_PASSWORD_FILE: '{{ lookup(''env'', ''ANSIBLE_VAULT_PASSWORD_FILE'') | default(lookup(''env'', ''HOME'') ~ ''/.ansible_vault-pass'', true) }}'
+                  register: health_encrypt_result
+                  timeout: 120
+                  ignore_errors: true
+                  delegate_to: localhost
+                  become: false
+                  vars:
+                    ansible_connection: local
+                - name: '[SESSION] Record controller encryption failure'
+                  vars:
+                    session_result: '{{ health_encrypt_result | default({}) }}'
+                  block: *session_guard_tasks
+            - name: '[HEALTH] Report missing required identity output'
+              ansible.builtin.fail:
+                msg: Required device identity output was not collected/saved; see encrypted system_health.json.
+              ignore_errors: true
+              when:
+              - not health_snapshot_data.required_complete
+
+        - name: "[ASA] Get connections (show conn)"
+          timeout: 330
+          cisco.asa.asa_command: { commands: ["show conn"] }
+          become: yes
+          become_method: enable
+          register: asa_conn
+          failed_when: false
+          when: "not (harvest_connection_failed | default(false) | bool)"
+
+        - name: '[SESSION] Record remote failure before the next command'
+          vars:
+            session_result: '{{ asa_conn | default({}) }}'
+          block: *session_guard_tasks
+
+        - name: '[SAVE] asa_iface_ip'
+          vars:
+            save_file: interfaces_state
+            save_ok: '{{ asa_iface_ip is defined and asa_iface_ip is not failed and asa_iface_ip is not unreachable }}'
+            save_txt: '{{ asa_iface_ip.stdout | default('''') }}'
+            save_json: '{{ asa_iface_ip.stdout_lines | default([]) | to_nice_json }}'
+          block: &save_cmd_output_tasks
+            - name: '[SAVE] Ensure cache dirs'
+              delegate_to: localhost
+              vars:
+                ansible_connection: local
+              ansible.builtin.file:
+                path: '{{ item }}'
+                state: directory
+                mode: '0755'
+              loop:
+              - '{{ cache_base }}/{{ inventory_hostname }}'
+              - '{{ cache_base | replace(''device_cache'', ''json_data_warehouse/device_cache'') }}/{{ inventory_hostname }}'
+              when: (save_ok | bool) and (save_txt | default('') | string | trim | length > 0) and not (save_txt | default('') | string | regex_search('(?im)^\s*(?:%\s*(?:Invalid|Error|Unknown)|syntax
+                error|command parse error|Command fail)'))
+            - name: '[SAVE] Write {{ save_file }}.txt'
+              delegate_to: localhost
+              vars:
+                ansible_connection: local
+              ansible.builtin.copy:
+                content: '{{ save_txt }}'
+                dest: '{{ cache_base }}/{{ inventory_hostname }}/{{ save_file }}.txt'
+                mode: '0600'
+              no_log: true
+              when: (save_ok | bool) and (save_txt | default('') | string | trim | length > 0) and not (save_txt | default('') | string | regex_search('(?im)^\s*(?:%\s*(?:Invalid|Error|Unknown)|syntax
+                error|command parse error|Command fail)'))
+            - name: '[SAVE] Write {{ save_file }}.json'
+              delegate_to: localhost
+              vars:
+                ansible_connection: local
+              ansible.builtin.copy:
+                content: '{{ save_json }}'
+                dest: '{{ cache_base | replace(''device_cache'', ''json_data_warehouse/device_cache'') }}/{{ inventory_hostname }}/{{ save_file }}.json'
+                mode: '0600'
+              no_log: true
+              when: (save_ok | bool) and (save_txt | default('') | string | trim | length > 0) and (save_json | default('') | length > 0) and not (save_txt | default('') | string
+                | regex_search('(?im)^\s*(?:%\s*(?:Invalid|Error|Unknown)|syntax error|command parse error|Command fail)'))
+
+        - name: '[SAVE] interfaces'
+          vars:
+            save_file: interfaces
+            save_ok: "{{ asa_iface_detail is defined and asa_iface_detail is not failed and asa_iface_detail is not unreachable and not (asa_iface_detail.skipped | default(false)) }}"
+            save_txt: "{{ asa_iface_detail.stdout[0] | default('') }}"
+            save_json: ''
+          block: *save_cmd_output_tasks
+
+        - name: '[SAVE] asa_iface_cfg'
+          vars:
+            save_file: interfaces_cfg
+            save_ok: '{{ asa_iface_cfg is defined and asa_iface_cfg is not failed and asa_iface_cfg is not unreachable and not asa_iface_cfg.skipped | default(false) }}'
+            save_txt: '{{ asa_iface_cfg.stdout | default('''') }}'
+            save_json: '{{ asa_iface_cfg.stdout_lines | default([]) | to_nice_json }}'
+          block: *save_cmd_output_tasks
+
+        - name: '[SAVE] asa_route_rib'
+          vars:
+            save_file: routing_state
+            save_ok: '{{ asa_route_rib is defined and asa_route_rib is not failed and asa_route_rib is not unreachable }}'
+            save_txt: "{{ asa_route_rib.stdout[0] | default('') }}"
+            save_json: '{{ asa_route_rib.stdout_lines | default([]) | to_nice_json }}'
+          block: *save_cmd_output_tasks
+
+        - name: '[SAVE] asa_route_cfg'
+          vars:
+            save_file: routing_cfg
+            save_ok: '{{ asa_route_cfg is defined and asa_route_cfg is not failed and asa_route_cfg is not unreachable and not asa_route_cfg.skipped | default(false) }}'
+            save_txt: '{{ asa_route_cfg.stdout | default('''') }}'
+            save_json: '{{ asa_route_cfg.stdout_lines | default([]) | to_nice_json }}'
+          block: *save_cmd_output_tasks
+
+        - name: '[SAVE] asa_vpn_detail'
+          vars:
+            save_file: vpn_state
+            save_ok: '{{ asa_vpn_detail is defined and asa_vpn_detail is not failed and asa_vpn_detail is not unreachable }}'
+            save_txt: '{{ asa_vpn_detail.stdout | default('''') }}'
+            save_json: '{{ asa_vpn_detail.stdout_lines | default([]) | to_nice_json }}'
+          block: *save_cmd_output_tasks
+
+        - name: '[SAVE] asa_vpn_cfg'
+          vars:
+            save_file: vpn_cfg
+            save_ok: '{{ asa_vpn_cfg is defined and asa_vpn_cfg is not failed and asa_vpn_cfg is not unreachable and not asa_vpn_cfg.skipped | default(false) }}'
+            save_txt: '{{ asa_vpn_cfg.stdout | default('''') }}'
+            save_json: '{{ asa_vpn_cfg.stdout_lines | default([]) | to_nice_json }}'
+          block: *save_cmd_output_tasks
+
+        - name: '[SAVE] asa_arp'
+          vars:
+            save_file: arp
+            save_ok: '{{ asa_arp is defined and asa_arp is not failed and asa_arp is not unreachable }}'
+            save_txt: '{{ asa_arp.stdout | default('''') }}'
+            save_json: '{{ asa_arp.stdout_lines | default([]) | to_nice_json }}'
+          block: *save_cmd_output_tasks
+
+        - name: '[SAVE] asa_nat'
+          vars:
+            save_file: nat
+            save_ok: '{{ asa_nat is defined and asa_nat is not failed and asa_nat is not unreachable }}'
+            save_txt: '{{ asa_nat.stdout | default('''') }}'
+            save_json: '{{ asa_nat.stdout_lines | default([]) | to_nice_json }}'
+          block: *save_cmd_output_tasks
+
+        - name: '[SAVE] asa_xlate'
+          vars:
+            save_file: xlate
+            save_ok: '{{ asa_xlate is defined and not (asa_xlate.skipped | default(false)) and asa_xlate is not failed and asa_xlate is not unreachable }}'
+            save_txt: '{{ asa_xlate.stdout[0] | default('''') }}'
+            save_json: ''
+          block: *save_cmd_output_tasks
+
+        - name: '[SAVE] asa_anyconnect'
+          vars:
+            save_file: vpn_anyconnect
+            save_ok: '{{ asa_anyconnect is defined and asa_anyconnect is not failed and asa_anyconnect is not unreachable }}'
+            save_txt: '{{ asa_anyconnect.stdout | default('''') }}'
+            save_json: '{{ asa_anyconnect.stdout_lines | default([]) | to_nice_json }}'
+          block: *save_cmd_output_tasks
+
+        - name: '[SAVE] asa_acl'
+          vars:
+            save_file: acl_state
+            save_ok: '{{ asa_acl is defined and asa_acl is not failed and asa_acl is not unreachable }}'
+            save_txt: "{{ asa_acl.stdout[0] | default('') }}"
+            save_json: '{{ asa_acl.stdout_lines | default([]) | to_nice_json }}'
+          block: *save_cmd_output_tasks
+
+        - name: '[SAVE] objects'
+          vars:
+            save_file: objects
+            save_ok: '{{ asa_obj_group is defined and asa_obj_group is not failed and asa_obj_group is not unreachable and asa_obj is defined and asa_obj is not failed and
+              asa_obj is not unreachable }}'
+            save_txt: |
+              {{ asa_obj_group.stdout | default('') }}
+              {{ asa_obj.stdout | default('') }}
+            save_json: '{{ {''object_groups'': asa_obj_group.stdout_lines | default([]), ''objects'': asa_obj.stdout_lines | default([]) } | to_nice_json }}'
+          block: *save_cmd_output_tasks
+
+        - name: '[SAVE] asa_conn'
+          vars:
+            save_file: connections
+            save_ok: '{{ asa_conn is defined and not (asa_conn.skipped | default(false)) and asa_conn is not failed and asa_conn is not unreachable }}'
+            save_txt: '{{ asa_conn.stdout[0] | default('''') }}'
+            save_json: ''
+          block: *save_cmd_output_tasks
+
+        - name: '[SAVE] Legacy ASA version inventory'
+          vars:
+            save_file: inventory
+            save_ok: "{{ version_record.saved | default(false) }}"
+            save_txt: "{{ version_record.output | default('') }}"
+            save_json: ''
+            version_record: "{{ health_records | default([]) | selectattr('id', 'equalto', 'version') | first | default({}) }}"
+          block: *save_cmd_output_tasks
+
+        - name: '[SECURITY] Encrypt health output after the final ASA read'
+          when:
+          - health_enabled | default(true) | bool
+          - health_encrypt_files is defined
+          block: *health_encrypt_tasks
+
+        - name: "[LOCAL] Check at least one command succeeded on this host"
+          ansible.builtin.set_fact:
+            host_reached: "{{ ([asa_iface_ip, asa_route_rib, asa_vpn_detail, asa_arp, asa_nat, asa_anyconnect, asa_acl, asa_obj_group, asa_obj] | reject('failed') | reject('unreachable') | list | length) > 0 }}"
+
+        - name: "Ensure ASA device dirs"
+          delegate_to: localhost
+          vars:
+            ansible_connection: local
+          ansible.builtin.file:
+            path: "{{ cache_base }}/{{ inventory_hostname }}"
+            state: directory
+            mode: '0755'
+          when: host_reached | bool
+
+        - name: "JSON Ensure ASA device dirs"
+          delegate_to: localhost
+          vars:
+            ansible_connection: local
+          ansible.builtin.file:
+            path: "{{ cache_base | replace('device_cache', 'json_data_warehouse/device_cache') }}/{{ inventory_hostname }}"
+            state: directory
+            mode: '0755'
+          when: host_reached | bool
+
+        - name: "Save ASA Meta"
+          no_log: true
+          delegate_to: localhost
+          vars:
+            ansible_connection: local
+          ansible.builtin.copy:
+            content: "{{ {'hostname': inventory_hostname, 'vendor': 'asa', 'harvested_at': now(fmt='%Y-%m-%dT%H:%M:%S')} | to_nice_json }}"
+            dest: "{{ cache_base }}/{{ inventory_hostname }}/_meta.json"
+          when: host_reached | bool
+
+        - name: "Save JSON ASA Meta"
+          no_log: true
+          delegate_to: localhost
+          vars:
+            ansible_connection: local
+          ansible.builtin.copy:
+            content: "{{ {'hostname': inventory_hostname, 'vendor': 'asa', 'harvested_at': now(fmt='%Y-%m-%dT%H:%M:%S')} | to_nice_json }}"
+            dest: "{{ cache_base | replace('device_cache', 'json_data_warehouse/device_cache') }}/{{ inventory_hostname }}/_meta.json"
+          when: host_reached | bool
+
+        - name: "[LOCAL] Ensure mate ASA cache dirs"
+          delegate_to: localhost
+          vars:
+            ansible_connection: local
+          ansible.builtin.file:
+            path: "{{ item }}"
+            state: directory
+            mode: '0755'
+          loop:
+            - "{{ cache_base }}/{{ inventory_hostname }}-sec"
+            - "{{ cache_base | replace('device_cache', 'json_data_warehouse/device_cache') }}/{{ inventory_hostname }}-sec"
+          when: asa_mate_ok | bool
+
+        - name: "Save mate ASA state"
+          no_log: true
+          delegate_to: localhost
+          vars:
+            ansible_connection: local
+          ansible.builtin.copy:
+            content: "{{ item.stdout[0] }}"
+            dest: "{{ cache_base }}/{{ inventory_hostname }}-sec/{{ item.item.file }}.txt"
+          loop: "{{ asa_mate.results | default([]) }}"
+          when: item.stdout is defined
+
+        - name: "Save JSON mate ASA state"
+          no_log: true
+          delegate_to: localhost
+          vars:
+            ansible_connection: local
+          ansible.builtin.copy:
+            content: "{{ {'command': item.item.cmd, 'output': item.stdout[0]} | to_nice_json }}"
+            dest: "{{ cache_base | replace('device_cache', 'json_data_warehouse/device_cache') }}/{{ inventory_hostname }}-sec/{{ item.item.file }}.json"
+          loop: "{{ asa_mate.results | default([]) }}"
+          when: item.stdout is defined
+
+    - name: "[OL] Save structured device facts"
+      when: ol_facts_scope | bool
+      block:
+        - name: "[LOCAL] Decide whether this device's data may be saved"
+          vars:
+            gather_results: "{{ [fgt_status | default({}), cisco_asa_facts | default({}), cisco_ios_facts | default({}), cisco_nxos_facts | default({}), dell_raw | default({}), junos_ver_json | default({}), junos_hw_json | default({})] }}"
+          ansible.builtin.set_fact:
+            ol_facts_ok: >-
+              {{
+                (gather_results | select('failed') | list | length == 0)
+                and (gather_results | select('unreachable') | list | length == 0)
+              }}
+
+        - name: "[LOCAL] Report devices skipped (nothing saved)"
+          ansible.builtin.debug:
+            msg: "{{ inventory_hostname }}: gather failed - nothing saved"
+          when: not ol_facts_ok | bool
+
+        - name: "Ensure Device Cache Directory Exists"
+          ansible.builtin.file:
+            path: "{{ cache_base }}/{{ inventory_hostname }}"
+            state: directory
+            mode: '0755'
+          delegate_to: localhost
+          become: false
+          vars:
+            ansible_connection: local
+          when: ol_facts_ok | bool
+          ignore_errors: yes
+
+        - name: "Ensure JSON Device Cache Directory Exists"
+          ansible.builtin.file:
+            path: "{{ cache_base | replace('device_cache', 'json_data_warehouse/device_cache') }}/{{ inventory_hostname }}"
+            state: directory
+            mode: '0755'
+          delegate_to: localhost
+          become: false
+          vars:
+            ansible_connection: local
+          when: ol_facts_ok | bool
+          ignore_errors: yes
+
+        - name: "[LOCAL] Save Structured JSON to Cache"
+          no_log: true
+          ansible.builtin.copy:
+            content: "{{ {'cisco_asa_facts': cisco_asa_facts.ansible_facts | default({}), 'cisco_ios_facts': cisco_ios_facts.ansible_facts | default({}), 'cisco_nxos_facts': cisco_nxos_facts.ansible_facts | default({}), 'dell_facts': dell_facts.ansible_facts | default({}), 'junos_ver': junos_ver_json.stdout | default([]), 'junos_hw': junos_hw_json.stdout | default([]), 'fgt_status': fgt_status.stdout_lines | default([]) } | to_nice_json }}"
+            dest: "{{ cache_base }}/{{ inventory_hostname }}/inventory_structured.json"
+          delegate_to: localhost
+          become: false
+          vars:
+            ansible_connection: local
+          when: ol_facts_ok | bool
+          ignore_errors: yes
+
+        - name: "[LOCAL] Save Structured JSON to JSON Warehouse"
+          no_log: true
+          ansible.builtin.copy:
+            content: "{{ {'cisco_asa_facts': cisco_asa_facts.ansible_facts | default({}), 'cisco_ios_facts': cisco_ios_facts.ansible_facts | default({}), 'cisco_nxos_facts': cisco_nxos_facts.ansible_facts | default({}), 'dell_facts': dell_facts.ansible_facts | default({}), 'junos_ver': junos_ver_json.stdout | default([]), 'junos_hw': junos_hw_json.stdout | default([]), 'fgt_status': fgt_status.stdout_lines | default([]) } | to_nice_json }}"
+            dest: "{{ cache_base | replace('device_cache', 'json_data_warehouse/device_cache') }}/{{ inventory_hostname }}/inventory_structured.json"
+          delegate_to: localhost
+          become: false
+          vars:
+            ansible_connection: local
+          when: ol_facts_ok | bool
+          ignore_errors: yes
+
+    - name: "[OL] Save running config outputs"
+      when: ol_cfg_do | bool
+      block:
+        - name: "[OL] Save ASA config, JSON twin, encrypt"
+          when: "(ol_out is defined) and (ol_out is not failed) and (ol_out is not unreachable) and (ol_out.stdout is defined) and ((ol_out.stdout[0] | default('') | length) > 0)"
+          block:
+            - name: "[OL] Ensure config directories"
+              delegate_to: localhost
+              become: false
+              vars:
+                ansible_connection: local
+              ansible.builtin.file:
+                path: "{{ item }}"
+                state: directory
+                mode: '0755'
+              loop:
+                - "{{ ol_cfg_file | dirname }}"
+                - "{{ ol_cfg_json | dirname }}"
+                - "{{ cache_base }}/{{ inventory_hostname }}"
+
+            - name: "[OL] Write config file"
+              no_log: true
+              delegate_to: localhost
+              become: false
+              vars:
+                ansible_connection: local
+              ansible.builtin.copy:
+                content: |
+                  # ============================================================
+                  # CONFIG BACKUP: {{ inventory_hostname }}
+                  # DATE: {{ lookup('pipe', 'date +%Y-%m-%d_%H:%M:%S') }}
+                  # ============================================================
+                  {{ ol_out.stdout[0] }}
+                dest: "{{ ol_cfg_file }}"
+                mode: '0600'
+
+            - name: "[OL] Save raw running config for offline tools"
+              delegate_to: localhost
+              become: false
+              vars:
+                ansible_connection: local
+              ansible.builtin.copy:
+                content: "{{ ol_out.stdout[0] }}"
+                dest: "{{ cache_base }}/{{ inventory_hostname }}/running_config.txt"
+                mode: '0600'
+
+            - name: "[OL] Write JSON twin from the file just written"
+              delegate_to: localhost
+              become: false
+              vars:
+                ansible_connection: local
+              ansible.builtin.command: >-
+                python3 {{ (playbook_dir ~ '/../../shared_utils/lab_warehouse_paths.py') | quote }} cfg2json
+                --src {{ ol_cfg_file | quote }} --dst {{ ol_cfg_json | quote }} --nested
+              changed_when: true
+
+            - name: "[OL] Encrypt config files at rest"
+              delegate_to: localhost
+              become: false
+              vars:
+                ansible_connection: local
+              environment: { ANSIBLE_VAULT_PASSWORD_FILE: "{{ lookup('env', 'LAB_ANSIBLE_VAULT_PASSWORD_FILE') | default(playbook_dir ~ '/../../../.ansible_vault-pass', true) }}" }
+              ansible.builtin.shell: |
+                printf '%s\n' {{ ol_cfg_file | quote }} {{ ol_cfg_json | quote }} | xargs -r grep -L "^\$ANSIBLE_VAULT;" | xargs -r ansible-vault encrypt --encrypt-vault-id default
+              changed_when: true
+
+        - name: "[OL] Release config text from memory"
+          ansible.builtin.set_fact:
+            ol_out: {}
+            ol_out2: {}
+
+    - name: "[SECURITY] Encrypt this device's cache files at rest"
+      delegate_to: localhost
+      become: false
+      vars:
+        ansible_connection: local
+        json_cache_base: "{{ cache_base | replace('device_cache', 'json_data_warehouse/device_cache') }}"
+      environment: { ANSIBLE_VAULT_PASSWORD_FILE: "{{ lookup('env', 'LAB_ANSIBLE_VAULT_PASSWORD_FILE') | default(playbook_dir ~ '/../../../.ansible_vault-pass', true) }}" }
+      ansible.builtin.shell: |
+        find {{ (cache_base ~ '/' ~ item) | quote }} {{ (json_cache_base ~ '/' ~ item) | quote }} -maxdepth 1 -type f \( -name '*.txt' -o -name '*.cfg' -o -name '*.json' \) -print0 2>/dev/null |
+          xargs -0 -r grep -L -Z '^\$ANSIBLE_VAULT;' | xargs -0 -r ansible-vault encrypt --encrypt-vault-id default
+      loop: "{{ [inventory_hostname] + ([inventory_hostname ~ '-sec'] if asa_mate_ok | default(false) | bool else []) }}"
+
+    - name: "[SESSION] Close persistent connection after this device"
+      ansible.builtin.meta: reset_connection

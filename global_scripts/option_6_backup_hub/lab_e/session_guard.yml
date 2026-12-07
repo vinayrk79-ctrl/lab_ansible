@@ -1,0 +1,32 @@
+# Included after each remote result. Local saves/encryption still run, while
+# later remote tasks are skipped after the first failed connection/command.
+- name: "[SESSION] Remember remote failure"
+  no_log: true
+  ansible.builtin.set_fact:
+    harvest_connection_failed: >-
+      {{ (harvest_connection_failed | default(false) | bool)
+         or (session_result is failed)
+         or (session_result is unreachable)
+         or ((session_result.results | default([]) | select('unreachable') | list | length) > 0)
+         or ((session_result.rc | default(0) | int) != 0)
+         or ((session_result.msg | default('') | string |
+              regex_search('(?i)authentication|permission denied|timed? out|timeout|connection (?:closed|reset|refused)|unable to connect')) is not none)
+         or ((session_result.results | default([]) | selectattr('msg', 'defined') |
+              map(attribute='msg') | join(' ') |
+              regex_search('(?i)authentication|permission denied|timed? out|timeout|connection (?:closed|reset|refused)|unable to connect')) is not none) }}
+  when: not (session_result.skipped | default(false) | bool)
+
+- name: "[SESSION] Report that further remote work is stopped"
+  when:
+    - not (session_result.skipped | default(false) | bool)
+    - harvest_connection_failed | default(false) | bool
+    - not (harvest_connection_failure_reported | default(false) | bool)
+  block:
+    - name: "[SESSION] Record first connection failure in audit"
+      ansible.builtin.fail:
+        msg: "Remote work stopped for this host after a failed command or connection."
+      ignore_errors: true
+
+    - name: "[SESSION] Remember that the failure was reported"
+      ansible.builtin.set_fact:
+        harvest_connection_failure_reported: true

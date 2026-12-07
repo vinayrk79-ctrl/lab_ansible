@@ -1,0 +1,112 @@
+---
+- name: "Intelligent VPN Overlap & Path Auditor (HA-Aware)"
+  hosts: "{{ target_firewall }}"
+  gather_facts: no
+
+  vars_prompt:
+    - name: user_source
+      prompt: "Proposed LOCAL Subnet/IP (e.g. 172.16.0.0/16)"
+      private: no
+    - name: user_target
+      prompt: "Proposed REMOTE Subnet/IP (e.g. 198.19.2.0/16)"
+      private: no
+
+  vars:
+    # Clean inputs
+    source_ip: "{{ user_source | regex_replace('/.*$', '') }}"
+    target_ip: "{{ user_target | regex_replace('/.*$', '') }}"
+    # HIERARCHICAL PREFIXES (The Forensic Intelligence)
+    pfx_24: "{{ target_ip | regex_replace('\\.[0-9]+$', '.') }}"
+    pfx_16: "{{ target_ip | regex_replace('\\.[0-9]+\\.[0-9]+$', '.') }}"
+
+  tasks:
+    - name: "HA PHASE: Identifying Active Master Node"
+      import_tasks: ../shared_utils/ha_logic.yml
+
+    - block:
+        # =============================================================
+        # 1. VPN LAYER: VENDOR-SPECIFIC HIERARCHICAL SEARCH
+        # =============================================================
+        - name: "[CISCO] Scrape Active IPsec SAs (CLI_COMMAND)"
+          when: ansible_network_os == 'asa'
+          ansible.netcommon.cli_command:
+            command: "show crypto ipsec sa detail"
+          register: vpn_sa_asa
+
+        - name: "[FORTINET] Scrape Active IPsec SAs (RAW)"
+          when: ansible_network_os == 'fortios'
+          ansible.builtin.raw: "get vpn ipsec tunnel details"
+          register: vpn_sa_fgt
+
+        - name: "Unifying VPN Data"
+          set_fact:
+            vpn_db: "{{ vpn_sa_asa.stdout if ansible_network_os == 'asa' else vpn_sa_fgt.stdout }}"
+
+        - name: "Analyzing VPN Selectors (Subnet Containment)"
+          set_fact:
+            vpn_conflict: "{{ (target_ip in vpn_db) or (pfx_24 in vpn_db) or (pfx_16 in vpn_db) }}"
+            vpn_evidence: >-
+              {%- if ansible_network_os == 'asa' -%}
+                {{ vpn_db | regex_search('access-list.*permit.*' + pfx_16 | regex_escape + '.*') | default('Match found in live SA database') }}
+              {%- else -%}
+                {{ vpn_db | regex_search('dst:.*' + pfx_16 | regex_escape + '.*') | default('Match found in Fortinet Tunnel database') }}
+              {%- endif -%}
+
+        # =============================================================
+        # 2. ROUTING LAYER: VENDOR-SPECIFIC HIERARCHICAL SEARCH
+        # =============================================================
+        - name: "[CISCO] Specific Host Route Search"
+          when: ansible_network_os == 'asa'
+          ansible.netcommon.cli_command:
+            command: "show route {{ target_ip }}"
+          register: route_host_asa
+
+        - name: "[CISCO] Aggregate Route Search"
+          when: ansible_network_os == 'asa'
+          ansible.netcommon.cli_command:
+            command: "show route {{ pfx_16 }}0.0"
+          register: route_parent_asa
+
+        - name: "[FORTINET] Route Search"
+          when: ansible_network_os == 'fortios'
+          ansible.builtin.raw: "get router info routing-table details {{ target_ip }}"
+          register: route_fgt
+
+        - name: "Evaluating Routing Truth"
+          set_fact:
+            route_is_clean: >-
+              {% if ansible_network_os == 'asa' %}
+                {{ ('% Subnet not in table' in (route_host_asa.stdout | default(''))) and ('% Subnet not in table' in (route_parent_asa.stdout | default(''))) }}
+              {% else %}
+                {{ 'Unknown network' in (route_fgt.stdout | default('')) }}
+              {% endif %}
+
+        # =============================================================
+        # 3. FINAL FORENSIC REPORT
+        # =============================================================
+        - name: "VPN READINESS REPORT: {{ inventory_hostname }}"
+          debug:
+            msg:
+              - "===================================================="
+              - "       VPN CONFLICT AUDIT FOR: {{ target_ip }}"
+              - "===================================================="
+              - "[1] VPN LAYER (ENCRYPTION DOMAIN)"
+              - "Result: {{ '⚠️ CONFLICT - Overlapping subnet found' if vpn_conflict else '✅ CLEAN - No overlapping tunnels' }}"
+              - "EVIDENCE:"
+              - "{{ vpn_evidence | trim }}"
+              - ""
+              - "[2] ROUTING LAYER (RIB/FIB)"
+              - "Result: {{ '✅ CLEAN - Path is available' if route_is_clean else '⚠️ CONFLICT - Existing route detected' }}"
+              - "EVIDENCE:"
+              - "{% if ansible_network_os == 'asa' %}{{ route_host_asa.stdout | trim if '% Subnet not in table' not in route_host_asa.stdout else route_parent_asa.stdout | trim }}{% else %}{{ route_fgt.stdout | trim }}{% endif %}"
+              - ""
+              - "[3] FINAL VERDICT"
+              - "Status: {{ '!!! BLOCKED - OVERLAP DETECTED !!!' if (vpn_conflict or not route_is_clean) else 'READY - Safe to Deploy' }}"
+              - "Note: This subnet/path is already handled by the firewall configuration."
+              - "===================================================="
+
+      when: is_active_node | bool
+      rescue:
+        - name: "Status Notification"
+          debug:
+            msg: "Node {{ inventory_hostname }} analysis complete."

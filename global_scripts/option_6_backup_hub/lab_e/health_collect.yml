@@ -1,0 +1,75 @@
+# Included inside the existing host pass; never resets or opens a connection.
+- name: "[HEALTH] Load platform read definitions"
+  ansible.builtin.include_vars:
+    file: "{{ playbook_dir }}/../health_profiles.yml"
+    name: health_definitions
+
+- name: "[HEALTH] Start this device snapshot"
+  ansible.builtin.set_fact:
+    health_records: []
+    health_captured_at: "{{ now(utc=true, fmt='%Y-%m-%dT%H:%M:%SZ') }}"
+
+- name: "[HEALTH] Ensure private snapshot folders before saving output"
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    mode: '0700'
+  loop:
+    - "{{ cache_base }}/{{ inventory_hostname }}"
+    - "{{ cache_base | replace('device_cache', 'json_data_warehouse/device_cache') }}/{{ inventory_hostname }}"
+  delegate_to: localhost
+  become: false
+  vars:
+    ansible_connection: local
+
+- name: "[HEALTH] Read raw SSH devices through their existing master only"
+  harvest_mux_read:
+    commands: "{{ health_definitions.health_profiles[health_vendor] | rejectattr('reuse', 'defined') | list }}"
+  register: health_mux_results
+  timeout: 120
+  when:
+    - health_vendor in ['fortios', 'dell']
+    - not (harvest_connection_failed | default(false) | bool)
+
+- name: "[SESSION] Record health transport failure"
+  ansible.builtin.include_tasks: session_guard.yml
+  vars:
+    session_result: "{{ health_mux_results.records | default([]) | health_mux_session_result }}"
+
+- name: "[HEALTH] Collect and save each command"
+  ansible.builtin.include_tasks: health_read.yml
+  loop: "{{ health_definitions.health_profiles[health_vendor] }}"
+  loop_control:
+    loop_var: health_spec
+    label: "{{ health_spec.id }}"
+
+- name: "[HEALTH] Build a snapshot with explicit per-command status"
+  ansible.builtin.set_fact:
+    health_snapshot_data: "{{ health_records | health_snapshot(health_vendor, inventory_hostname, health_captured_at, health_native_facts | default({})) }}"
+
+- name: "[HEALTH] Save snapshot and JSON twin"
+  ansible.builtin.copy:
+    content: "{{ health_snapshot_data | to_nice_json }}"
+    dest: "{{ item }}/system_health.json"
+    mode: '0600'
+  loop:
+    - "{{ cache_base }}/{{ inventory_hostname }}"
+    - "{{ cache_base | replace('device_cache', 'json_data_warehouse/device_cache') }}/{{ inventory_hostname }}"
+  delegate_to: localhost
+  become: false
+  vars:
+    ansible_connection: local
+
+- name: "[HEALTH] Build the exact files written by this snapshot"
+  ansible.builtin.set_fact:
+    health_encrypt_files: "{{ [cache_base ~ '/' ~ inventory_hostname ~ '/system_health.json', (cache_base | replace('device_cache', 'json_data_warehouse/device_cache')) ~ '/' ~ inventory_hostname ~ '/system_health.json'] + (health_records | selectattr('saved', 'equalto', true) | map(attribute='path') | list) }}"
+
+- name: "[SECURITY] Encrypt health output after remote reads"
+  ansible.builtin.include_tasks: health_encrypt.yml
+  when: health_encrypt_now | default(true) | bool
+
+- name: "[HEALTH] Report missing required identity output"
+  ansible.builtin.fail:
+    msg: "Required device identity output was not collected/saved; see encrypted system_health.json."
+  ignore_errors: true
+  when: not health_snapshot_data.required_complete

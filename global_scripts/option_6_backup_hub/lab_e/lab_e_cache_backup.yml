@@ -1,0 +1,349 @@
+---
+# =============================================================================
+# LAB_E — Cache Backup Playbook
+# Gathers running configs, interfaces, ARP, and routing from all LAB_E devices.
+# Saves to standard data_warehouse path so all existing audit/report scripts
+# automatically pick up LAB_E data.
+#
+# Hosts come from the isolated LAB_E group in global_inventory/dc_inventory_tree.yaml.
+# Usage: ansible-playbook global_scripts/option_6_backup_hub/lab_e/lab_e_cache_backup.yml -i global_inventory/dc_inventory_tree.yaml
+# =============================================================================
+
+- ansible.builtin.import_playbook: lab_e_asa.yml
+- ansible.builtin.import_playbook: lab_e_switches.yml
+
+- name: "LAB_E BACKUP: Cisco IOS Router"
+  hosts: LAB_E_cisco_routers
+  gather_facts: no
+  module_defaults:
+    ansible.builtin.copy:
+      mode: '0600'
+  no_log: true
+  serial: "{{ harvest_max_inflight | default(2) | int }}"
+  ignore_errors: true
+  ignore_unreachable: true
+  max_fail_percentage: 100
+  become: yes
+  become_method: enable
+  vars:
+    ansible_connection: network_cli
+    ansible_network_os: ios
+    wh_root: "{{ lookup('ansible.builtin.env', 'LAB_ANSIBLE_WAREHOUSE') | default(playbook_dir ~ '/../../../data_warehouse', true) }}"
+    cache_base: "{{ wh_root }}/device_cache/encrypted"
+    ansible_command_timeout: 90
+    ansible_connect_timeout: 30
+    ansible_network_cli_retries: 0
+    lab_e_host_creds:         "{{ hostvars[inventory_hostname]['lab_e_creds'].get(inventory_hostname, {}) if 'lab_e_creds' in hostvars[inventory_hostname] else {} }}"
+    ansible_user:            "{{ lab_e_host_creds.user | default(omit) }}"
+    ansible_password:        "{{ lab_e_host_creds.pass | default(omit) }}"
+    ansible_become_password: "{{ lab_e_host_creds.enable | default(omit) }}"
+    ansible_network_cli_ssh_type: paramiko
+    ansible_ssh_common_args: >-
+      -o StrictHostKeyChecking=yes
+      -o HostKeyAlgorithms=+ssh-rsa,ssh-dss
+      -o PubkeyAcceptedKeyTypes=+ssh-rsa,ssh-dss
+      -o KexAlgorithms=+diffie-hellman-group1-sha1,diffie-hellman-group14-sha1
+  tasks:
+    - name: "[DIR] Ensure Cache Directory"
+      ansible.builtin.file:
+        path: "{{ cache_base }}/{{ inventory_hostname }}"
+        state: directory
+        mode: '0755'
+      delegate_to: localhost
+      become: no
+      vars:
+        ansible_connection: local
+
+    - name: "[RTR] Disable Pager"
+      register: harvest_remote_result
+      when: "not (harvest_connection_failed | default(false) | bool)"
+      timeout: 120
+      cisco.ios.ios_command:
+        commands: "terminal length 0"
+      ignore_errors: yes
+
+
+    - name: "[SESSION] Record remote failure before the next command"
+      ansible.builtin.include_tasks: session_guard.yml
+      vars:
+        session_result: "{{ harvest_remote_result | default({}) }}"
+    - name: "[RTR] Gather Running Config"
+      when: "not (harvest_connection_failed | default(false) | bool)"
+      timeout: 120
+      cisco.ios.ios_command:
+        commands: "show running-config"
+      register: rtr_config
+      ignore_errors: yes
+
+
+    - name: "[SESSION] Record remote failure before the next command"
+      ansible.builtin.include_tasks: session_guard.yml
+      vars:
+        session_result: "{{ rtr_config | default({}) }}"
+    - name: "[RTR] Gather Interfaces"
+      when: "not (harvest_connection_failed | default(false) | bool)"
+      timeout: 120
+      cisco.ios.ios_command:
+        commands: "show ip interface brief"
+      register: rtr_intf
+      ignore_errors: yes
+
+
+    - name: "[SESSION] Record remote failure before the next command"
+      ansible.builtin.include_tasks: session_guard.yml
+      vars:
+        session_result: "{{ rtr_intf | default({}) }}"
+    - name: "[RTR] Gather Routing Table"
+      when: "not (harvest_connection_failed | default(false) | bool)"
+      timeout: 120
+      cisco.ios.ios_command:
+        commands: "show ip route"
+      register: rtr_route
+      ignore_errors: yes
+
+
+    - name: "[SESSION] Record remote failure before the next command"
+      ansible.builtin.include_tasks: session_guard.yml
+      vars:
+        session_result: "{{ rtr_route | default({}) }}"
+    - name: "[RTR] Gather NAT"
+      when: "not (harvest_connection_failed | default(false) | bool)"
+      timeout: 120
+      cisco.ios.ios_command:
+        commands: "show ip nat translations"
+      register: rtr_nat
+      ignore_errors: yes
+
+
+    - name: "[SESSION] Record remote failure before the next command"
+      ansible.builtin.include_tasks: session_guard.yml
+      vars:
+        session_result: "{{ rtr_nat | default({}) }}"
+    - name: "[RTR] Gather NAT configuration"
+      when: "not (harvest_connection_failed | default(false) | bool)"
+      timeout: 120
+      cisco.ios.ios_command:
+        commands: "show running-config | include ip nat"
+      register: rtr_nat_cfg
+      ignore_errors: yes
+
+
+    - name: "[SESSION] Record remote failure before the next command"
+      ansible.builtin.include_tasks: session_guard.yml
+      vars:
+        session_result: "{{ rtr_nat_cfg | default({}) }}"
+    - name: "[RTR] Gather NAT statistics"
+      when: "not (harvest_connection_failed | default(false) | bool)"
+      timeout: 120
+      cisco.ios.ios_command:
+        commands: "show ip nat statistics"
+      register: rtr_nat_stats
+      ignore_errors: yes
+
+
+    - name: "[SESSION] Record remote failure before the next command"
+      ansible.builtin.include_tasks: session_guard.yml
+      vars:
+        session_result: "{{ rtr_nat_stats | default({}) }}"
+    - name: "[RTR] Gather Version"
+      when: "not (harvest_connection_failed | default(false) | bool)"
+      timeout: 120
+      cisco.ios.ios_command:
+        commands: "show version"
+      register: rtr_ver
+      ignore_errors: yes
+
+
+    - name: "[SESSION] Record remote failure before the next command"
+      ansible.builtin.include_tasks: session_guard.yml
+      vars:
+        session_result: "{{ rtr_ver | default({}) }}"
+    - name: "[HEALTH] Capture device health in the existing device pass"
+      ansible.builtin.include_tasks: health_collect.yml
+      vars:
+        health_vendor: ios
+        health_existing_outputs: "{{ {'version': rtr_ver | default({'skipped': true})} }}"
+        health_native_facts: {}
+      when:
+        - health_enabled | default(true) | bool
+
+    - name: "[RTR] Save Running Config"
+      ansible.builtin.copy:
+        content: "{{ rtr_config.stdout[0] | default('') }}"
+        dest: "{{ cache_base }}/{{ inventory_hostname }}/running_config.txt"
+      delegate_to: localhost
+      become: no
+      ignore_errors: yes
+      vars:
+        ansible_connection: local
+
+    - name: "[DIR] Ensure Running Config Directory"
+      ansible.builtin.file:
+        path: "{{ wh_root }}/running_configs/encrypted/LAB_E/routers"
+        state: directory
+        mode: 0755
+      delegate_to: localhost
+      become: no
+      vars:
+        ansible_connection: local
+
+    - name: "[DIR] Ensure JSON Running Config Directory"
+      ansible.builtin.file:
+        path: "{{ wh_root }}/json_data_warehouse/running_configs/encrypted/LAB_E/routers"
+        state: directory
+        mode: 0755
+      delegate_to: localhost
+      become: no
+      vars:
+        ansible_connection: local
+
+    - name: "[RTR] Save Running Config to WAREHOUSE"
+      ansible.builtin.copy:
+        content: "{{ rtr_config.stdout[0] | default('') }}"
+        dest: "{{ wh_root }}/running_configs/encrypted/LAB_E/routers/{{ inventory_hostname }}.cfg"
+      delegate_to: localhost
+      become: no
+      ignore_errors: yes
+      vars:
+        ansible_connection: local
+
+    - name: "[RTR] Save JSON Running Config to WAREHOUSE"
+      ansible.builtin.copy:
+        content: "{{ rtr_config.stdout_lines[0] | default(rtr_config.stdout[0].split('\n') if rtr_config.stdout is defined else []) | to_nice_json }}"
+        dest: "{{ wh_root }}/json_data_warehouse/running_configs/encrypted/LAB_E/routers/{{ inventory_hostname }}.json"
+      delegate_to: localhost
+      become: no
+      ignore_errors: yes
+      vars:
+        ansible_connection: local
+
+    - name: "[RTR] Save Interfaces"
+      ansible.builtin.copy:
+        content: "{{ rtr_intf.stdout[0] | default('') }}"
+        dest: "{{ cache_base }}/{{ inventory_hostname }}/interfaces.txt"
+      delegate_to: localhost
+      become: no
+      ignore_errors: yes
+      vars:
+        ansible_connection: local
+
+    - name: "[RTR] Save Routes"
+      ansible.builtin.copy:
+        content: "{{ rtr_route.stdout[0] | default('') }}"
+        dest: "{{ cache_base }}/{{ inventory_hostname }}/routing_table.txt"
+      delegate_to: localhost
+      become: no
+      ignore_errors: yes
+      vars:
+        ansible_connection: local
+
+    - name: "[RTR] Save NAT"
+      ansible.builtin.copy:
+        content: "{{ rtr_nat.stdout[0] | default('') }}"
+        dest: "{{ cache_base }}/{{ inventory_hostname }}/nat.txt"
+      delegate_to: localhost
+      become: no
+      ignore_errors: yes
+      vars:
+        ansible_connection: local
+
+    - name: "[RTR] Save NAT configuration"
+      ansible.builtin.copy:
+        content: "{{ rtr_nat_cfg.stdout[0] | default('') }}"
+        dest: "{{ cache_base }}/{{ inventory_hostname }}/nat_cfg.txt"
+      delegate_to: localhost
+      become: no
+      when: rtr_nat_cfg.stdout is defined
+      ignore_errors: yes
+      vars:
+        ansible_connection: local
+
+    - name: "[RTR] Save NAT statistics"
+      ansible.builtin.copy:
+        content: "{{ rtr_nat_stats.stdout[0] | default('') }}"
+        dest: "{{ cache_base }}/{{ inventory_hostname }}/nat_stats.txt"
+      delegate_to: localhost
+      become: no
+      when: rtr_nat_stats.stdout is defined
+      ignore_errors: yes
+      vars:
+        ansible_connection: local
+
+    - name: "[RTR] Save Version"
+      ansible.builtin.copy:
+        content: "{{ rtr_ver.stdout[0] | default('') }}"
+        dest: "{{ cache_base }}/{{ inventory_hostname }}/inventory.txt"
+      delegate_to: localhost
+      become: no
+      ignore_errors: yes
+      vars:
+        ansible_connection: local
+
+    - name: "[VAULT] Encrypt Device Cache Files"
+      register: lab_e_encrypt_result
+      timeout: 120
+      environment: { ANSIBLE_VAULT_PASSWORD_FILE: "{{ lookup('env', 'LAB_ANSIBLE_VAULT_PASSWORD_FILE') | default(playbook_dir ~ '/../../../.ansible_vault-pass', true) }}" }
+      ansible.builtin.shell: >
+        find {{ cache_base }}/{{ inventory_hostname }} -maxdepth 1 -type f \( -name "*.txt" -o -name "*.json" \) 2>/dev/null | xargs -r grep -L "^\$ANSIBLE_VAULT;" | xargs -r ansible-vault encrypt --vault-password-file ./.ansible_vault-pass --encrypt-vault-id default
+      delegate_to: localhost
+      become: no
+      ignore_errors: true
+      vars:
+        ansible_connection: local
+
+
+    - name: "[SESSION] Record controller encryption failure"
+      ansible.builtin.include_tasks: session_guard.yml
+      vars:
+        session_result: "{{ lab_e_encrypt_result | default({}) }}"
+    - name: "[VAULT] Encrypt Warehouse Config Files"
+      register: lab_e_encrypt_result
+      timeout: 120
+      environment: { ANSIBLE_VAULT_PASSWORD_FILE: "{{ lookup('env', 'LAB_ANSIBLE_VAULT_PASSWORD_FILE') | default(playbook_dir ~ '/../../../.ansible_vault-pass', true) }}" }
+      ansible.builtin.shell: >
+        find "{{ wh_root }}/running_configs/encrypted/LAB_E/routers" "{{ wh_root }}/json_data_warehouse/running_configs/encrypted/LAB_E/routers" -maxdepth 1 -type f -name "{{ inventory_hostname }}.*" 2>/dev/null | xargs -r grep -L "^\$ANSIBLE_VAULT;" | xargs -r ansible-vault encrypt --vault-password-file ./.ansible_vault-pass --encrypt-vault-id default
+      delegate_to: localhost
+      become: no
+      ignore_errors: true
+      vars:
+        ansible_connection: local
+
+
+    - name: "[SESSION] Record controller encryption failure"
+      ansible.builtin.include_tasks: session_guard.yml
+      vars:
+        session_result: "{{ lab_e_encrypt_result | default({}) }}"
+    - name: "[SESSION] Close this device connection"
+      ansible.builtin.meta: reset_connection
+
+
+    - name: "[STATUS] Record LAB_E device result"
+      ansible.builtin.set_fact:
+        lab_e_backup_complete: >-
+          {{ not (harvest_connection_failed | default(false) | bool)
+             and (health_snapshot_data.required_complete | default(true) | bool) }}
+
+# Decide the run status only after all four collections and their cleanup.
+# Using the same inventory groups preserves direct --limit invocations.
+- name: "LAB_E BACKUP: Report final status"
+  hosts: LAB_E_cisco_firewalls:LAB_E_cisco_switches:LAB_E_dell_switches:LAB_E_cisco_routers
+  gather_facts: false
+  strategy: linear
+  tasks:
+    - name: "[STATUS] Report incomplete devices after all LAB_E plays"
+      ansible.builtin.assert:
+        that: lab_e_incomplete_hosts | length == 0
+        fail_msg: "LAB_E backup incomplete for {{ lab_e_incomplete_hosts | join(', ') }}. See categorized audit events."
+        success_msg: "All selected LAB_E device collections finished."
+      run_once: true
+      delegate_to: localhost
+      become: false
+      ignore_errors: false
+      vars:
+        ansible_connection: local
+        lab_e_complete_hosts: >-
+          {{ ansible_play_hosts_all | map('extract', hostvars)
+             | selectattr('lab_e_backup_complete', 'defined')
+             | selectattr('lab_e_backup_complete', 'equalto', true)
+             | map(attribute='inventory_hostname') | list }}
+        lab_e_incomplete_hosts: "{{ ansible_play_hosts_all | difference(lab_e_complete_hosts) | sort }}"

@@ -1,0 +1,19 @@
+# 🧠 MASTER HA DISPATCHER (v7.0)
+# Automatically selects the correct logic based on the firewall vendor.
+
+- name: "[HA] Applying Cisco Logic"
+  import_tasks: ha_logic_cisco.yml
+  when: ansible_network_os == 'asa'
+
+- name: "[HA] Applying Fortinet Logic"
+  import_tasks: ha_logic_fortinet.yml
+  when: ansible_network_os == 'fortios'
+
+- name: "Fallback: Default to ACTIVE for unsupported vendors"
+  set_fact:
+    is_active_node: true
+  when: is_active_node is undefined
+
+- name: "--- HA STATUS REPORT ---"
+  debug:
+    msg: "FIREWALL: {{ inventory_hostname }} | ROLE: {{ 'ACTIVE MASTER' if is_active_node else 'STANDBY NODE' }}"

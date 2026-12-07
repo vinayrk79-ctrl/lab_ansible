@@ -1,0 +1,10 @@
+---
+- name: Verify the lab controller
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  tasks:
+    - name: Confirm that the lab playbook ran locally
+      ansible.builtin.assert:
+        that: ansible_connection == 'local'
+        success_msg: Lab controller is ready.

@@ -1,0 +1,45 @@
+---
+# ═══════════════════════════════════════════════════
+# ASA Live Diagnostics (Ping / Traceroute)
+# ═══════════════════════════════════════════════════
+# Usage:
+#   ansible-playbook asa_diagnostics.yml -i ../../global_inventory/dc_inventory_tree.yaml -l <device_name> \
+#     -e "target_ips=198.19.12.8,198.19.31.1" -e "action=ping"
+#
+# Interactive (prompts for input):
+#   ansible-playbook asa_diagnostics.yml -i ../../global_inventory/dc_inventory_tree.yaml -l <device_name>
+# ═══════════════════════════════════════════════════
+
+- name: "ASA Live Diagnostics"
+  hosts: all
+  gather_facts: no
+
+  vars_prompt:
+    - name: action
+      prompt: "Action (ping / traceroute)"
+      default: "ping"
+      private: no
+
+    - name: target_ips
+      prompt: "Target IPs (comma-separated, e.g. 198.19.12.8,198.19.31.1)"
+      private: no
+
+  tasks:
+    - name: "Run live diagnostics via Python engine"
+      ansible.builtin.shell: >
+        python3 {{ playbook_dir }}/../shared_utils/live_diag_engine.py
+        --host "{{ ansible_host }}"
+        --user "{{ ansible_user }}"
+        --password "{{ ansible_password }}"
+        --device-type cisco_asa
+        --action "{{ action }}"
+        --targets "{{ target_ips }}"
+      delegate_to: localhost
+      register: diag_output
+      ignore_errors: yes
+      no_log: false
+
+    - name: "Display Results"
+      ansible.builtin.debug:
+        msg: "{{ diag_output.stdout_lines }}"
+      when: diag_output.stdout_lines is defined

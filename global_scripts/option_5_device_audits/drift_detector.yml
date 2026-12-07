@@ -1,0 +1,20 @@
+---
+- name: "SECURITY: Automated Drift Detection"
+  hosts: localhost
+  gather_facts: no
+  vars:
+    cache_base: "{{ playbook_dir }}/../data_warehouse/device_cache/encrypted"
+  tasks:
+    - name: "Identify Unmanaged Hardware (Drift Detection)"
+      ansible.builtin.debug:
+        msg: "Executing Drift Detection against NetBox and Golden Baseline cache."
+      
+    - name: "Run Drift Validation Script"
+      ansible.builtin.command: "python3 {{ playbook_dir }}/netbox_sync_engine.py --validate-drift"
+      register: drift_results
+      ignore_errors: yes
+
+    - name: "Alert on Drift"
+      ansible.builtin.debug:
+        msg: "CRITICAL ALERT: DRIFT DETECTED - {{ drift_results.stdout }}"
+      when: drift_results.rc != 0

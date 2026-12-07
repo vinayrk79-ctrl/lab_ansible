@@ -1,0 +1,50 @@
+---
+- name: LAB_A Data Center Connectivity Test
+  hosts: LAB_A
+  gather_facts: no
+  connection: network_cli
+  
+  vars_prompt:
+    - name: login_user
+      prompt: "Enter your Network Username"
+      private: no
+    - name: login_password
+      prompt: "Enter your Network Password"
+      private: yes
+
+  vars:
+    # Map the prompted vars to Ansible's connection variables
+    ansible_user: "{{ login_user }}"
+    ansible_password: "{{ login_password }}"
+
+  tasks:
+    # ==========================================
+    # 1. TEST CISCO DEVICES (ASA, IOS, NX-OS)
+    # ==========================================
+    - name: "TEST: Cisco Connectivity (ASA/IOS/NX-OS)"
+      when: ansible_network_os in ['cisco.asa', 'cisco.ios.ios', 'cisco.nxos.nxos']
+      ansible.netcommon.cli_command:
+        command: "show clock"
+      register: cisco_test
+      ignore_errors: yes
+
+    # ==========================================
+    # 2. TEST FORTINET DEVICES
+    # ==========================================
+    - name: "TEST: Fortinet Connectivity"
+      when: ansible_network_os == 'fortinet.fortios.fortios'
+      ansible.netcommon.cli_command:
+        command: "get system status | grep Version"
+      register: fortinet_test
+      ignore_errors: yes
+
+    # ==========================================
+    # 3. SUMMARY OUTPUT
+    # ==========================================
+    - name: "LAB_A CONNECTIVITY REPORT"
+      debug:
+        msg:
+          - "DEVICE: {{ inventory_hostname }}"
+          - "IP: {{ ansible_host }}"
+          - "STATUS: {{ 'SUCCESS' if (cisco_test.rc | default(0) == 0 and fortinet_test.rc | default(0) == 0) else 'FAILED' }}"
+          - "RESPONSE: {{ cisco_test.stdout | default(fortinet_test.stdout | default('No Response')) }}"

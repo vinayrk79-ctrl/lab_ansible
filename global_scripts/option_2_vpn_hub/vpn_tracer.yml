@@ -1,0 +1,251 @@
+---
+- name: "Intelligent VPN Dashboard & Deep-Dive (HA-Aware)"
+  hosts: "{{ target_hosts }}"
+  gather_facts: no
+
+  tasks:
+    - name: "HA PHASE: Identifying Active Master Node"
+      import_tasks: ../shared_utils/ha_logic.yml
+
+    # =============================================================
+    # 1. CISCO ASA LOGIC (PERFECTLY WORKING)
+    # =============================================================
+    - block:
+        - name: "[CISCO] Fetching live VPN state"
+          ansible.netcommon.cli_command:
+            command: "show vpn-sessiondb l2l"
+          register: vpn_raw_asa
+
+        - name: "[CISCO] Parsing active peers"
+          set_fact:
+            p_ips: "{{ (vpn_raw_asa.stdout[0] if (vpn_raw_asa.stdout is iterable and vpn_raw_asa.stdout is not string) else vpn_raw_asa.stdout) | default('') | regex_findall('Connection\\s+:\\s+(\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}\\.\\d{1,3})') | unique | list }}"
+
+        - name: "[CISCO] Initializing selection list"
+          set_fact:
+            peer_list: []
+
+        - name: "[CISCO] Building selection list"
+          set_fact:
+            peer_list: "{{ (peer_list | default([])) + [ {'id': index + 1, 'ip': item} ] }}"
+          loop: "{{ p_ips }}"
+          loop_control:
+            index_var: index
+
+        - name: "[CISCO] VPN OPERATIONAL DASHBOARD"
+          debug:
+            msg: |
+              FIREWALL: {{ inventory_hostname }}
+              ID  | ACTIVE PEER IP ADDRESS
+              -------------------------------------------------------------------
+              {% for p in peer_list %}{{ "%-3s | %-31s" | format(p.id, p.ip) }}
+              {% endfor %}
+              -------------------------------------------------------------------
+              TOTAL ACTIVE PEERS: {{ peer_list | length }}
+
+        - name: "[CISCO] Select Peer"
+          pause:
+            prompt: "Enter the ID number (1, 2, 3...) to deep-dive on {{ inventory_hostname }} (or Enter to skip)"
+          register: user_sel_asa
+          when: peer_list | length > 0
+
+        - name: "[CISCO] Resolving selection"
+          set_fact:
+            selected_ip: >-
+              {%- set sel = (user_sel_asa.user_input | default('')) | trim -%}
+              {%- set match = (peer_list | default([])) | selectattr('id', 'equalto', sel | int) | list -%}
+              {{- match[0].ip | trim if (match | length > 0 and sel != "") else '' -}}
+
+        - name: "[CISCO] Performing Deep-Dive"
+          when: selected_ip | default('') | trim != ""
+          ansible.netcommon.cli_command:
+            command: "{{ item }}"
+          loop:
+            - "show crypto isakmp sa detail | include {{ selected_ip }}"
+            - "show crypto ipsec sa peer {{ selected_ip }}"
+            - "show vpn-sessiondb detail l2l | include {{ selected_ip }}"
+            - "show run route | include {{ selected_ip }}"
+          register: deep_dive_asa
+
+        - name: "[CISCO] DETAILED DIAGNOSTIC REPORT"
+          when: selected_ip | default('') | trim != ""
+          debug:
+            msg: |
+              Results for Peer: {{ selected_ip }} on {{ inventory_hostname }}
+              ==================================================================================
+              {% for r in deep_dive_asa.results %}
+              [{{ r.item }}]
+              {{ (r.stdout[0] if r.stdout is iterable and r.stdout is not string else r.stdout) | default('No data') | trim }}
+              ----------------------------------------------------------------------------------
+              {% endfor %}
+              ==================================================================================
+      when: is_active_node | default(false) | bool and (ansible_network_os | default('') == 'asa')
+
+    # =============================================================
+    # 2. FORTINET LOGIC (DIRECT NAME v11.6)
+    # =============================================================
+    - block:
+        - name: "[FORTINET] Fetching VPN Summary"
+          ansible.builtin.raw: "get vpn ipsec tunnel summary"
+          register: vpn_summary_fgt
+
+        - name: "[FORTINET] Parsing Names and Peers"
+          set_fact:
+            f_names: "{{ vpn_summary_fgt.stdout | regex_findall(\"'([^']+)'\") }}"
+            f_peers: "{{ vpn_summary_fgt.stdout | regex_findall(\"'[^']+'\\s+([\\d\\.]+):\") }}"
+            f_stats: "{{ vpn_summary_fgt.stdout | regex_findall(\"selectors\\(total,up\\):\\s+(\\d+/\\d+)\") }}"
+
+        - name: "[FORTINET] Building Tunnel List"
+          set_fact:
+            tunnel_list: "{{ (tunnel_list | default([])) + [ {'id': index + 1, 'name': item, 'peer': f_peers[index] | default('Unknown'), 'status': f_stats[index] | default('N/A')} ] }}"
+          loop: "{{ f_names }}"
+          loop_control:
+            index_var: index
+
+        - name: "[FORTINET] VPN OPERATIONAL DASHBOARD"
+          debug:
+            msg: |
+              FIREWALL: {{ inventory_hostname }}
+              ID  | TUNNEL NAME                     | PEER IP         | SEL (UP/TOT)
+              -----------------------------------------------------------------------------
+              {% for t in tunnel_list %}{{ "%-3s | %-31s | %-15s | %-8s" | format(t.id, t.name, t.peer, t.status) }}
+              {% endfor %}
+              -----------------------------------------------------------------------------
+
+        - name: "[FORTINET] Select Tunnel"
+          pause:
+            prompt: "Enter ID to deep-dive on {{ inventory_hostname }} (or Enter to exit)"
+          register: user_sel_fgt
+          when: tunnel_list | length > 0
+
+        - name: "[FORTINET] Resolving selection"
+          set_fact:
+            sel_obj: "{{ (tunnel_list | selectattr('id', 'equalto', user_sel_fgt.user_input | int) | list | first) if (user_sel_fgt.user_input | default('') != '') else {} }}"
+
+        - name: "[FORTINET] Phase 2 Deep-Dive (Selectors)"
+          when: sel_obj.name is defined
+          ansible.builtin.raw: "diagnose vpn tunnel list name '{{ sel_obj.name }}'"
+          register: fgt_p2_res
+
+        - name: "[FORTINET] Phase 1 Deep-Dive (Diagnostics)"
+          when: sel_obj.name is defined
+          ansible.builtin.raw: "diagnose vpn ike gateway list name '{{ sel_obj.name }}'"
+          register: fgt_p1_res
+
+        - name: "[FORTINET] DETAILED DIAGNOSTIC REPORT"
+          when: sel_obj.name is defined
+          debug:
+            msg: |
+              Results for Tunnel: {{ sel_obj.name }} ({{ sel_obj.peer }}) on {{ inventory_hostname }}
+              ==================================================================================
+              [IPSEC TUNNEL SELECTORS - PHASE 2]
+              {{ fgt_p2_res.stdout | regex_replace('(?m)^.*#.*$', '') | trim }}
+              
+              [IKE GATEWAY DIAGNOSTICS - PHASE 1]
+              {{ fgt_p1_res.stdout | regex_replace('(?m)^.*#.*$', '') | trim }}
+              ==================================================================================
+      when: is_active_node | default(false) | bool and (ansible_network_os | default('') == 'fortios')
+
+    # =============================================================
+    # 3. JUNIPER LOGIC (JUNOS)
+    # =============================================================
+    - block:
+        - name: "[JUNIPER] Fetching live VPN state (Active Peers)"
+          ansible.netcommon.cli_command:
+            command: "show security ike active-peer brief"
+          register: vpn_raw_junos
+
+        - name: "[JUNIPER] Parsing active peers"
+          set_fact:
+            j_ips: "{{ (vpn_raw_junos.stdout[0] if (vpn_raw_junos.stdout is iterable and vpn_raw_junos.stdout is not string) else vpn_raw_junos.stdout) | default('') | regex_findall('([\\d\\.]+)\\s+\\d+\\s+([^\\s]+)') }}"
+
+        - name: "[JUNIPER] Building selection list"
+          set_fact:
+            peer_list: "{{ (peer_list | default([])) + [ {'id': index + 1, 'ip': item[0], 'ike_id': item[1]} ] }}"
+          loop: "{{ j_ips }}"
+          loop_control:
+            index_var: index
+
+        - name: "[JUNIPER] Select Peer"
+          pause:
+            prompt: |
+              FIREWALL: {{ inventory_hostname }}
+              ID  | REMOTE IP ADDRESS               | PEER IKE-ID
+              -----------------------------------------------------------------------------
+              {% for p in peer_list | default([]) %}
+              {{ "%-3s | %-31s | %-31s" | format(p.id, p.ip, p.ike_id) }}
+              {% endfor %}
+              -----------------------------------------------------------------------------
+              Enter ID to deep-dive on {{ inventory_hostname }} (or Enter to exit):
+          register: user_sel_junos
+          when: peer_list | default([]) | length > 0
+
+        - name: "[JUNIPER] Resolving selection"
+          set_fact:
+            sel_obj: "{{ (peer_list | selectattr('id', 'equalto', user_sel_junos.user_input | int) | list | first) if (user_sel_junos.user_input | default('') != '') else {} }}"
+
+        - name: "[JUNIPER] Phase 1 Deep-Dive (IKE Config Collection)"
+          when: sel_obj.ike_id is defined
+          ansible.netcommon.cli_command:
+            command: "show configuration security ike | display set"
+          register: junos_ike_cfg
+
+        - name: "[JUNIPER] Phase 2 Deep-Dive (IPSec Config Collection)"
+          when: sel_obj.ip is defined
+          ansible.netcommon.cli_command:
+            command: "show configuration security ipsec | display set"
+          register: junos_ipsec_cfg
+
+        - name: "[JUNIPER] Filtering Configuration Objects"
+          when: sel_obj.ike_id is defined
+          set_fact:
+            raw_ike: "{{ (junos_ike_cfg.stdout[0] if (junos_ike_cfg.stdout is iterable and junos_ike_cfg.stdout is not string) else junos_ike_cfg.stdout) | default('') }}"
+            raw_ipsec: "{{ (junos_ipsec_cfg.stdout[0] if (junos_ipsec_cfg.stdout is iterable and junos_ipsec_cfg.stdout is not string) else junos_ipsec_cfg.stdout) | default('') }}"
+            
+        - name: "[JUNIPER] Mapping Gateway Name"
+          when: sel_obj.ike_id is defined
+          set_fact:
+            gw_name: "{{ raw_ike | regex_search('set security ike gateway ([\\S]+) dynamic user-at-hostname \"?' ~ sel_obj.ike_id ~ '\"?', '\\1') | first | default('NOT_FOUND') }}"
+            
+        - name: "[JUNIPER] Mapping VPN Name"
+          when: sel_obj.ike_id is defined and gw_name != 'NOT_FOUND'
+          set_fact:
+            vpn_name: "{{ raw_ipsec | regex_search('set security ipsec vpn ([\\S]+) ike gateway ' ~ gw_name, '\\1') | first | default('NOT_FOUND') }}"
+
+        - name: "[JUNIPER] Phase 1 Deep-Dive (IKE SA Detailed)"
+          when: sel_obj.ip is defined
+          ansible.netcommon.cli_command:
+            command: "show security ike security-associations detail {{ sel_obj.ip }}"
+          register: junos_ike_sa
+
+        - name: "[JUNIPER] Phase 2 Deep-Dive (IPSec SA Detailed)"
+          when: sel_obj.ip is defined and vpn_name is defined and vpn_name != 'NOT_FOUND'
+          ansible.netcommon.cli_command:
+            command: "show security ipsec security-associations detail vpn-name {{ vpn_name }}"
+          register: junos_ipsec_sa
+
+        - name: "[JUNIPER] Generating Filtered Outputs"
+          when: sel_obj.ike_id is defined
+          set_fact:
+            filtered_ike: "{{ raw_ike | regex_findall('set security ike gateway ' ~ gw_name ~ '.*') | join('\n') }}"
+            filtered_ipsec: "{{ raw_ipsec | regex_findall('set security ipsec vpn ' ~ (vpn_name | default('NOT_FOUND')) ~ '.*') | join('\n') }}"
+
+        - name: "[JUNIPER] DETAILED DIAGNOSTIC REPORT"
+          when: sel_obj.ip is defined
+          pause:
+            seconds: 1
+            prompt: |
+              Results for Tunnel: {{ sel_obj.ip }} ({{ sel_obj.ike_id }}) on {{ inventory_hostname }}
+              ==================================================================================
+              [IKE SECURITY ASSOCIATIONS (Phase 1)]
+              {{ (junos_ike_sa.stdout[0] if (junos_ike_sa.stdout is iterable and junos_ike_sa.stdout is not string) else junos_ike_sa.stdout) | default('No data') | trim }}
+              
+              [IPSEC SECURITY ASSOCIATIONS (Phase 2)]
+              {{ (junos_ipsec_sa.stdout[0] if (junos_ipsec_sa.stdout is iterable and junos_ipsec_sa.stdout is not string) else junos_ipsec_sa.stdout) | default('No data') | trim }}
+              
+              [IKE GATEWAY CONFIGURATION]
+              {{ filtered_ike | default('No gateway configuration found matching ' ~ sel_obj.ike_id) | trim }}
+              
+              [IPSEC CONFIGURATION]
+              {{ filtered_ipsec | default('No IPSec configuration found matching gateway ' ~ (gw_name | default('NOT_FOUND'))) | trim }}
+              ==================================================================================
+      when: is_active_node | default(false) | bool and (ansible_network_os | default('') == 'junos')

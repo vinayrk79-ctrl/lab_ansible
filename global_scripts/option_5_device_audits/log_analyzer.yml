@@ -1,0 +1,66 @@
+---
+- name: "Centralized Log Forensics & Analysis"
+  hosts: "{{ target_hosts | default('global_log_servers') }}"
+  gather_facts: no
+
+  vars_prompt:
+    - name: search_query
+      prompt: "Enter IP or keyword to search in logs"
+      private: no
+    - name: lines_to_pull
+      prompt: "Number of matching lines to retrieve"
+      default: "50"
+      private: no
+
+  tasks:
+    - block:
+        - name: "Validating search input"
+          fail:
+            msg: "Search query cannot be empty."
+          when: search_query | default('') | trim == ""
+
+        - name: "Detecting log path for {{ inventory_hostname }}"
+          set_fact:
+            target_path: "{{ log_paths[inventory_hostname] | default('/var/log/') }}"
+
+        # Type 1: Security Denies
+        - name: "Searching for Security Deny events"
+          ansible.builtin.shell: "grep -iE 'deny|block|drop' {{ target_path }}* | grep '{{ search_query }}' | tail -n {{ lines_to_pull }}"
+          register: security_logs
+          ignore_errors: yes
+
+        # Type 2: VPN Events
+        - name: "Searching for VPN negotiation events"
+          ansible.builtin.shell: "grep -iE 'isakmp|ipsec' {{ target_path }}* | grep '{{ search_query }}' | tail -n {{ lines_to_pull }}"
+          register: vpn_logs
+          ignore_errors: yes
+
+        # Type 3: General Traffic
+        - name: "General traffic trace for {{ search_query }}"
+          ansible.builtin.shell: "grep '{{ search_query }}' {{ target_path }}* | tail -n {{ lines_to_pull }}"
+          register: general_logs
+          ignore_errors: yes
+
+        - name: "Generating Log Analysis Report: {{ inventory_hostname }}"
+          debug:
+            msg: |
+              --------------------------------------------------------------------
+              LOG FORENSICS REPORT: {{ inventory_hostname }}
+              SEARCH TARGET: {{ search_query }}
+              LOG PATH: {{ target_path }}
+              --------------------------------------------------------------------
+              
+              [1] SECURITY REJECTIONS (Deny/Block):
+              {{ security_logs.stdout | default('No recent deny events found.') | trim }}
+              
+              [2] VPN & TUNNEL EVENTS:
+              {{ vpn_logs.stdout | default('No recent VPN events found.') | trim }}
+              
+              [3] RAW TRAFFIC HITS (LAST {{ lines_to_pull }} LINES):
+              {{ general_logs.stdout | default('No matching raw traffic found.') | trim }}
+              --------------------------------------------------------------------
+
+      rescue:
+        - name: "Logging connection failure"
+          debug:
+            msg: "Could not access log server {{ inventory_hostname }}."

@@ -1,0 +1,37 @@
+# Included right after a device command so its output reaches disk immediately
+# (encrypted later by the play's encrypt task and the final sweep).
+# Inputs: save_file (base name), save_ok (bool), save_txt, save_json (empty string = no JSON twin).
+- name: "[SAVE] Ensure cache dirs"
+  delegate_to: localhost
+  vars:
+    ansible_connection: local
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    mode: '0755'
+  loop:
+    - "{{ cache_base }}/{{ inventory_hostname }}"
+    - "{{ cache_base | replace('device_cache', 'json_data_warehouse/device_cache') }}/{{ inventory_hostname }}"
+  when: (save_ok | bool) and (save_txt | default('') | string | trim | length > 0) and not (save_txt | default('') | string | regex_search('(?im)^\s*(?:%\s*(?:Invalid|Error|Unknown)|syntax error|command parse error|Command fail)'))
+
+- name: "[SAVE] Write {{ save_file }}.txt"
+  delegate_to: localhost
+  vars:
+    ansible_connection: local
+  ansible.builtin.copy:
+    content: "{{ save_txt }}"
+    dest: "{{ cache_base }}/{{ inventory_hostname }}/{{ save_file }}.txt"
+    mode: '0600'
+  no_log: true
+  when: (save_ok | bool) and (save_txt | default('') | string | trim | length > 0) and not (save_txt | default('') | string | regex_search('(?im)^\s*(?:%\s*(?:Invalid|Error|Unknown)|syntax error|command parse error|Command fail)'))
+
+- name: "[SAVE] Write {{ save_file }}.json"
+  delegate_to: localhost
+  vars:
+    ansible_connection: local
+  ansible.builtin.copy:
+    content: "{{ save_json }}"
+    dest: "{{ cache_base | replace('device_cache', 'json_data_warehouse/device_cache') }}/{{ inventory_hostname }}/{{ save_file }}.json"
+    mode: '0600'
+  no_log: true
+  when: (save_ok | bool) and (save_txt | default('') | string | trim | length > 0) and (save_json | default('') | length > 0) and not (save_txt | default('') | string | regex_search('(?im)^\s*(?:%\s*(?:Invalid|Error|Unknown)|syntax error|command parse error|Command fail)'))

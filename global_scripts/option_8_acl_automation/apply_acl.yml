@@ -1,0 +1,130 @@
+---
+- name: "Intelligent ACL Provisioning & Overlap Audit (HA-Aware)"
+  hosts: "{{ target_firewall }}"
+  gather_facts: no
+
+  vars_prompt:
+    - name: src_ip
+      prompt: "Source IP (e.g. 198.19.4.5)"
+      private: no
+    - name: dst_ip
+      prompt: "Destination IP (e.g. 198.19.9.10)"
+      private: no
+    - name: proto
+      prompt: "Protocol (tcp, udp, icmp)"
+      default: "tcp"
+      private: no
+    - name: dst_port
+      prompt: "Destination Port (e.g. 443)"
+      default: "443"
+      private: no
+
+  tasks:
+    - name: "Importing HA State Logic"
+      import_tasks: ../shared_utils/ha_logic.yml
+
+    - block:
+        # =============================================================
+        # 1. PATH & INTERFACE DISCOVERY
+        # =============================================================
+        - name: "Locating Ingress Interface for {{ src_ip }}"
+          when: is_active_node
+          ansible.netcommon.cli_command:
+            command: "{{ 'show route ' + src_ip if ansible_network_os == 'asa' else 'get router info routing-table details ' + src_ip }}"
+          register: ingress_discovery
+
+        - name: "Locating Egress Interface for {{ dst_ip }}"
+          when: is_active_node
+          ansible.netcommon.cli_command:
+            command: "{{ 'show route ' + dst_ip if ansible_network_os == 'asa' else 'get router info routing-table details ' + dst_ip }}"
+          register: egress_discovery
+
+        - name: "Identifying active Access-Groups"
+          when: is_active_node and ansible_network_os == 'asa'
+          ansible.netcommon.cli_command:
+            command: "show running-config access-group"
+          register: cisco_groups
+
+        # =============================================================
+        # 2. THE "EXISTING ALLOW" AUDIT
+        # =============================================================
+        - name: "Extracting Ingress Interface Name"
+          when: is_active_node and ansible_network_os == 'asa'
+          set_fact:
+            ingress_iface: >-
+              {% if 'is directly connected' in (ingress_discovery.stdout | default('')) %}
+                {{ ingress_discovery.stdout | regex_search('is directly connected, (\\S+)', '\\1') | first | regex_replace('[^a-zA-Z0-9_-]', '') }}
+              {% elif ingress_discovery.stdout_lines is defined and (ingress_discovery.stdout_lines | length > 0) %}
+                {{ ingress_discovery.stdout_lines[0].split(',')[-1] | trim | regex_replace('[^a-zA-Z0-9_-]', '') }}
+              {% else %}
+                outside
+              {% endif %}
+
+        - name: "[CISCO] Pre-Check: Simulated Packet Trace"
+          when: is_active_node and ansible_network_os == 'asa'
+          ansible.netcommon.cli_command:
+            command: "packet-tracer input {{ ingress_iface }} {{ proto }} {{ src_ip }} 1234 {{ dst_ip }} {{ dst_port }} detailed"
+          register: cisco_trace
+
+        - name: "[FORTINET] Pre-Check: IPROPE Policy Lookup"
+          when: is_active_node and ansible_network_os == 'fortios'
+          ansible.builtin.raw: "diagnose firewall iprope lookup {{ src_ip }} 1234 {{ dst_ip }} {{ dst_port }} {{ proto }} any"
+          register: fgt_lookup
+
+        # =============================================================
+        # 3. RAW CONFIG SEARCH (Subnet Intelligence)
+        # =============================================================
+        - name: "Recursive Subnet Search in Raw Config"
+          when: is_active_node
+          ansible.netcommon.cli_command:
+            command: >
+              {{ 'show running-config access-list | include ' + dst_ip | regex_replace('\\.[0-9]+$', '') if ansible_network_os == 'asa' 
+              else 'show full-configuration firewall policy | grep -B 5 ' + dst_ip | regex_replace('\\.[0-9]+$', '') }}
+          register: raw_search
+
+        # =============================================================
+        # 4. FINAL READINESS & PROVISIONING REPORT
+        # =============================================================
+        - name: "ACL Provisioning Analysis: {{ inventory_hostname }}"
+          debug:
+            msg: |
+              --------------------------------------------------------------------
+              PROVISIONING REPORT FOR: {{ src_ip }} -> {{ dst_ip }}:{{ dst_port }}
+              --------------------------------------------------------------------
+              [1] DISCOVERED PATH:
+              Source sit behind: {{ ingress_iface | default('Detected via Routing Table') }}
+              
+              [2] CURRENT STATUS:
+              {% if ansible_network_os == 'asa' %}
+              RESULT: {{ 'ALREADY ALLOWED' if 'allow' in cisco_trace.stdout.lower() else 'DENIED' }}
+              {% if 'allow' in cisco_trace.stdout.lower() %}
+              EXISTING RULE: {{ cisco_trace.stdout | regex_search('Phase: 2[\\s\\S]*?Action: ALLOW') }}
+              {% endif %}
+              {% else %}
+              RESULT: {{ 'ALREADY ALLOWED' if 'policy' in fgt_lookup.stdout.lower() else 'DENIED' }}
+              {{ fgt_lookup.stdout | trim }}
+              {% endif %}
+
+              [3] RAW CONFIG OVERLAP SEARCH:
+              {{ raw_search.stdout | default('No overlapping subnet rules found in config.') | trim }}
+
+              [4] PROPOSED CONFIGURATION (IF DENIED):
+              {% if ansible_network_os == 'asa' %}
+              # Command to apply:
+              access-list <ACL_NAME> extended permit {{ proto }} host {{ src_ip }} host {{ dst_ip }} eq {{ dst_port }}
+              {% else %}
+              # Command to apply:
+              config firewall policy
+                edit 0
+                  set srcaddr "NEW_OBJ_{{ src_ip }}"
+                  set dstaddr "NEW_OBJ_{{ dst_ip }}"
+                  set service "{{ dst_port }}"
+                  set action accept
+              {% endif %}
+              --------------------------------------------------------------------
+          when: is_active_node
+
+      rescue:
+        - name: "Error during audit"
+          debug:
+            msg: "The audit could not be completed on {{ inventory_hostname }}. Verify connectivity."

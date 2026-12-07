@@ -1,0 +1,143 @@
+- name: "[HEALTH] Require an existing persistent connection before another read"
+  harvest_connection_ready: {}
+  register: health_connection_state
+  timeout: 5
+  when: health_vendor not in ['fortios', 'dell']
+
+- name: "[SESSION] Stop remote work if the existing connection has expired"
+  ansible.builtin.include_tasks: session_guard.yml
+  vars:
+    session_result: "{{ {'health_unavailable': true} | health_session_result }}"
+  when:
+    - health_vendor not in ['fortios', 'dell']
+    - not (health_connection_state.ready | default(false) | bool)
+    - health_spec.id not in (health_existing_outputs | default({}))
+
+- name: "[HEALTH] Read ASA snapshot command"
+  harvest_existing_command:
+    module: cisco.asa.asa_command
+    socket_path: "{{ health_connection_state.socket_path | default(none) }}"
+    commands: ["{{ health_spec.command }}"]
+  register: health_asa_result
+  become: false
+  timeout: 35
+  failed_when: false
+  vars:
+    ansible_command_timeout: 20
+    harvest_optional_read: true
+  when:
+    - health_vendor == 'asa'
+    - health_connection_state.ready | default(false) | bool
+    - health_spec.id not in (health_existing_outputs | default({}))
+    - not (harvest_connection_failed | default(false) | bool)
+
+- name: "[SESSION] Record health transport failure"
+  ansible.builtin.include_tasks: session_guard.yml
+  vars:
+    session_result: "{{ health_asa_result | default({}) | health_session_result }}"
+  when: health_vendor == 'asa'
+
+- name: "[HEALTH] Read IOS snapshot command"
+  harvest_existing_command:
+    module: cisco.ios.ios_command
+    socket_path: "{{ health_connection_state.socket_path | default(none) }}"
+    commands: ["{{ health_spec.command }}"]
+  register: health_ios_result
+  become: false
+  timeout: 35
+  failed_when: false
+  vars:
+    ansible_command_timeout: 20
+    harvest_optional_read: true
+  when:
+    - health_vendor == 'ios'
+    - health_connection_state.ready | default(false) | bool
+    - health_spec.id not in (health_existing_outputs | default({}))
+    - not (harvest_connection_failed | default(false) | bool)
+
+- name: "[SESSION] Record health transport failure"
+  ansible.builtin.include_tasks: session_guard.yml
+  vars:
+    session_result: "{{ health_ios_result | default({}) | health_session_result }}"
+  when: health_vendor == 'ios'
+
+- name: "[HEALTH] Read NXOS snapshot command"
+  harvest_existing_command:
+    module: cisco.nxos.nxos_command
+    socket_path: "{{ health_connection_state.socket_path | default(none) }}"
+    commands: ["{{ health_spec.command }}"]
+  register: health_nxos_result
+  become: false
+  timeout: 35
+  failed_when: false
+  vars:
+    ansible_command_timeout: 20
+    harvest_optional_read: true
+  when:
+    - health_vendor == 'nxos'
+    - health_connection_state.ready | default(false) | bool
+    - health_spec.id not in (health_existing_outputs | default({}))
+    - not (harvest_connection_failed | default(false) | bool)
+
+- name: "[SESSION] Record health transport failure"
+  ansible.builtin.include_tasks: session_guard.yml
+  vars:
+    session_result: "{{ health_nxos_result | default({}) | health_session_result }}"
+  when: health_vendor == 'nxos'
+
+- name: "[HEALTH] Read Junos snapshot command"
+  harvest_existing_command:
+    module: junipernetworks.junos.junos_command
+    socket_path: "{{ health_connection_state.socket_path | default(none) }}"
+    commands: ["{{ health_spec.command }}"]
+  register: health_junos_result
+  become: false
+  timeout: 35
+  failed_when: false
+  vars:
+    ansible_command_timeout: 20
+    harvest_optional_read: true
+  when:
+    - health_vendor == 'junos'
+    - health_connection_state.ready | default(false) | bool
+    - health_spec.id not in (health_existing_outputs | default({}))
+    - not (harvest_connection_failed | default(false) | bool)
+
+- name: "[SESSION] Record health transport failure"
+  ansible.builtin.include_tasks: session_guard.yml
+  vars:
+    session_result: "{{ health_junos_result | default({}) | health_session_result }}"
+  when: health_vendor == 'junos'
+
+- name: "[HEALTH] Select this command result"
+  ansible.builtin.set_fact:
+    health_result: >-
+      {%- if health_spec.id in (health_existing_outputs | default({})) -%}
+      {{ health_existing_outputs[health_spec.id] }}
+      {%- elif health_vendor in ['fortios', 'dell'] -%}
+      {{ health_mux_results.records | default([]) | selectattr('spec.id', 'equalto', health_spec.id) | map(attribute='result') | first | default({'skipped': true}) }}
+      {%- elif not (health_connection_state.ready | default(false) | bool) -%}
+      {{ {'health_unavailable': true} }}
+      {%- else -%}
+      {{ {'asa': health_asa_result | default({}), 'ios': health_ios_result | default({}), 'nxos': health_nxos_result | default({}), 'junos': health_junos_result | default({})}[health_vendor] }}
+      {%- endif -%}
+
+- name: "[HEALTH] Classify this result without exposing exception text"
+  ansible.builtin.set_fact:
+    health_current: "{{ health_result | health_record(health_spec, health_captured_at) }}"
+
+- name: "[HEALTH] Save valid raw output without replacing it with an error"
+  ansible.builtin.copy:
+    content: "{{ health_current.output }}"
+    dest: "{{ cache_base }}/{{ inventory_hostname }}/{{ 'version' if health_spec.id == 'version' else 'health_' ~ health_spec.id }}.txt"
+    mode: '0600'
+  register: health_saved_output
+  when: health_current.status == 'captured'
+  delegate_to: localhost
+  become: false
+  vars:
+    ansible_connection: local
+
+- name: "[HEALTH] Record actual write status and source path"
+  ansible.builtin.set_fact:
+    health_records: "{{ health_records + [health_current | combine({'saved': (health_saved_output is not failed and not (health_saved_output.skipped | default(false))), 'path': cache_base ~ '/' ~ inventory_hostname ~ '/' ~ ('version' if health_spec.id == 'version' else 'health_' ~ health_spec.id) ~ '.txt'})] }}"

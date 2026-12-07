@@ -1,0 +1,41 @@
+---
+# ONE-LOGIN collector: facts + running config + device cache in ONE play per device OS (one login per device).
+# Run through collector/run_onelogin.sh. Maintained by hand from here on.
+# -----------------------------------------------------------------------------
+# PHASE 0: ARCHIVE ROTATION
+# -----------------------------------------------------------------------------
+- name: "ROTATE: Historical Device Cache"
+  hosts: localhost
+  gather_facts: no
+  vars:
+    wh_root: "{{ lookup('ansible.builtin.env', 'LAB_ANSIBLE_WAREHOUSE') | default(playbook_dir ~ '/../../../data_warehouse', true) }}"
+  tasks:
+    - name: "[ROTATOR] Archive Historical Cache State"
+      ansible.builtin.command: "python3 {{ playbook_dir }}/../../shared_utils/lab_warehouse_paths.py rotate --target device_cache/encrypted"
+      environment:
+        LAB_ANSIBLE_WAREHOUSE: "{{ wh_root }}"
+
+    - name: "[TRACK] Reset per-host attempt markers"
+      ansible.builtin.shell: |
+        mkdir -p "{{ harvest_attempts_dir | default(wh_root ~ '/device_cache/.harvest_attempts') }}"
+        find "{{ harvest_attempts_dir | default(wh_root ~ '/device_cache/.harvest_attempts') }}" -type f -delete
+      changed_when: false
+
+    - name: "[TRACK] Record harvest start time"
+      ansible.builtin.command: date +%s
+      register: harvest_start_cmd
+      changed_when: false
+
+    - name: "[TRACK] Remember harvest start time"
+      ansible.builtin.set_fact:
+        harvest_started: "{{ harvest_start_cmd.stdout | trim }}"
+
+    - name: "[ROTATOR] Archive running configs (at most once per config window)"
+      ansible.builtin.command: >-
+        python3 {{ playbook_dir }}/../../shared_utils/lab_warehouse_paths.py rotate-if-due
+        --target running_configs/encrypted --max-age-h {{ config_max_age_h | default(24) }}
+        {{ '--force' if (force_config | default(false) | bool) else '' }}
+      environment:
+        LAB_ANSIBLE_WAREHOUSE: "{{ wh_root }}"
+      when: config_enabled | default(true) | bool
+      changed_when: false

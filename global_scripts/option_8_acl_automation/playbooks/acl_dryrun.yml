@@ -1,0 +1,45 @@
+---
+# acl_dryrun.yml — Generate fix commands without pushing to any device
+# Usage:
+#   ansible-playbook global_scripts/option_8_acl_automation/playbooks/acl_dryrun.yml \
+#     -e "src=198.19.5.20 dst=198.19.6.100 proto=tcp port=443"
+
+- name: ACL Dry Run — Generate Fix Commands (No Device Changes)
+  hosts: localhost
+  connection: local
+  gather_facts: no
+
+  vars:
+    src:   "{{ src   | mandatory('src IP is required') }}"
+    dst:   "{{ dst   | mandatory('dst IP is required') }}"
+    proto: "{{ proto | default('tcp') }}"
+    port:  "{{ port  | default('any') }}"
+
+  tasks:
+    - name: Run ACL engine in dry-run mode
+      ansible.builtin.command:
+        argv:
+          - python3
+          - "{{ playbook_dir }}/../acl_engine.py"
+          - "--src"
+          - "{{ src }}"
+          - "--dst"
+          - "{{ dst }}"
+          - "--proto"
+          - "{{ proto }}"
+          - "--port"
+          - "{{ port }}"
+          - "--mode"
+          - "dryrun"
+        chdir: "{{ playbook_dir }}/.."
+      register: acl_result
+      changed_when: false
+
+    - name: Display dry-run report with proposed commands
+      ansible.builtin.debug:
+        msg: "{{ acl_result.stdout_lines }}"
+
+    - name: Show any errors
+      ansible.builtin.debug:
+        msg: "{{ acl_result.stderr_lines }}"
+      when: acl_result.stderr_lines | length > 0

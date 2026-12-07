@@ -1,0 +1,2 @@
+# One dependency baseline; keep version decisions in onboarding/requirements.txt.
+-r onboarding/requirements.txt

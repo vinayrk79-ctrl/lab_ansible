@@ -1,0 +1,12 @@
+# 🧠 PROVEN CISCO HA LOGIC (v7.0)
+- name: "[HA] Querying Cisco State"
+  ansible.netcommon.cli_command:
+    command: "show failover | include This host"
+  register: raw_asa_ha
+  ignore_errors: yes
+
+- name: "[HA] Evaluating Cisco Role"
+  set_fact:
+    is_active_node: >-
+      {%- set out = (raw_asa_ha.stdout | default('')) | string -%}
+      {{- true if ('Active' in out and 'This host' in out) or 'Failover Off' in out else false -}}

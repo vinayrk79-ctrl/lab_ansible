@@ -1,0 +1,39 @@
+# LAB Network Automation Platform — Python requirements
+# Install:  pip install -r onboarding/requirements.txt
+#
+# Baseline: ansible-core == 2.21.4 (requires Python 3.12+ on the controller).
+
+# --- Ansible ---------------------------------------------------------------
+ansible-core==2.21.4
+ansible==14.4.0
+
+# --- SSH / device connectivity --------------------------------------------
+paramiko==4.0.0
+ansible-pylibssh==1.4.0
+netmiko==4.7.0
+
+# --- CLI parsing (TextFSM + NTC templates) --------------------------------
+textfsm==2.1.0
+ntc-templates==9.1.0
+
+# --- Data / config formats ------------------------------------------------
+PyYAML==6.0.3
+deepdiff==9.1.0
+python-dateutil==2.8.2
+
+# --- Crypto (Ansible Vault AES-256) ---------------------------------------
+cryptography==48.0.0
+
+# --- HTTP / APIs ----------------------------------------------------------
+requests==2.31.0
+
+# --- Terminal UI ----------------------------------------------------------
+rich==15.0.0
+
+# --- Excel report generation ----------------------------------------------
+xlsxwriter==3.2.9
+openpyxl==3.1.2
+pandas==2.1.4
+
+# --- Interactive CLI / Expect --------------------------------------------
+pexpect==4.9.0
