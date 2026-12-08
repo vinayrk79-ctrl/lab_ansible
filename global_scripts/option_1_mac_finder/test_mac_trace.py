@@ -384,6 +384,9 @@ class PlaybookTest(unittest.TestCase):
             (root / "hosts.yml").write_text(yaml.safe_dump(inventory))
             env = {key: os.environ[key] for key in ("PATH", "HOME", "LANG") if key in os.environ}
             env["ANSIBLE_CONFIG"] = str(root / "ansible.cfg")
+            collections = source.parents[1] / ".ansible" / "collections"
+            if collections.is_dir():
+                env["ANSIBLE_COLLECTIONS_PATH"] = str(collections)
             def run(extra=(), entrypoint="dynamic_mac_trace.yml"):
                 args = ["ansible-playbook", f"finder/{entrypoint}", "-i", "hosts.yml",
                         "-e", "ansible_connection=local"]

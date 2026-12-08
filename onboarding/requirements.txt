@@ -11,6 +11,8 @@ ansible==14.4.0
 paramiko==4.0.0
 ansible-pylibssh==1.4.0
 netmiko==4.7.0
+ncclient==0.7.1
+jxmlease==1.0.3
 
 # --- CLI parsing (TextFSM + NTC templates) --------------------------------
 textfsm==2.1.0
@@ -33,7 +35,7 @@ rich==15.0.0
 # --- Excel report generation ----------------------------------------------
 xlsxwriter==3.2.9
 openpyxl==3.1.2
-pandas==2.1.4
+pandas==2.3.3
 
 # --- Interactive CLI / Expect --------------------------------------------
 pexpect==4.9.0

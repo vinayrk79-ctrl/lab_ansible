@@ -1,0 +1,4 @@
+---
+paths:
+  running_configs: examples/configs
+  device_cache: examples/cache

@@ -1,0 +1,7 @@
+---
+# Put live lab credentials in an ignored Ansible Vault under group_vars/.
+# Example keys for network devices:
+# ansible_user:
+# ansible_password:
+# ansible_become_pass:
+{}

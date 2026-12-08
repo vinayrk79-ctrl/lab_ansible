@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Lab Ansible Onboarding</title>
+  <style>
+    :root { color-scheme: light; font-family: system-ui, sans-serif; color: #172433; background: #f1f5f8; }
+    body { margin: 0; }
+    main { max-width: 52rem; margin: 0 auto; padding: 2.5rem 1.5rem; background: white; }
+    h1, h2, h3 { line-height: 1.2; }
+    h2 { margin-top: 2.3rem; border-bottom: 1px solid #dbe4eb; padding-bottom: .35rem; }
+    p, li, th, td { line-height: 1.55; }
+    nav ul { display: flex; flex-wrap: wrap; gap: .5rem 1.5rem; padding-left: 0; list-style: none; }
+    a { color: #075e75; }
+    pre { overflow-x: auto; padding: .9rem 1rem; background: #eff4f7; border-radius: .35rem; }
+    code { font-family: ui-monospace, monospace; overflow-wrap: anywhere; }
+    table { width: 100%; border-collapse: collapse; }
+    th, td { text-align: left; vertical-align: top; padding: .7rem; border-bottom: 1px solid #dbe4eb; }
+    @media print { main { padding: 0; } pre { white-space: pre-wrap; } }
+  </style>
+</head>
+<body>
+<main>
+  <h1>Lab Ansible Onboarding</h1>
+  <p>Set up a new controller, run the lab locally, and add credentials for your own emulators when you are ready to connect.</p>
+  <nav aria-label="On this page">
+    <ul>
+      <li><a href="#prerequisites">Prerequisites</a></li>
+      <li><a href="#install">Installation</a></li>
+      <li><a href="#verify">First run</a></li>
+      <li><a href="#live-lab">Live lab</a></li>
+      <li><a href="#troubleshooting">Troubleshooting</a></li>
+      <li><a href="#reference">File reference</a></li>
+    </ul>
+  </nav>
+
+  <h2 id="prerequisites">Prerequisites</h2>
+  <table>
+    <thead><tr><th scope="col">Requirement</th><th scope="col">Details</th></tr></thead>
+    <tbody>
+      <tr><th scope="row">Controller OS</th><td>Ubuntu 24.04 is the setup example. Debian-family Linux, Fedora/RHEL-family Linux, and macOS with Homebrew are covered by the installer. On Windows, run the Linux steps inside WSL2. Use Linux or WSL2 for the backup collector, which uses GNU utilities such as <code>flock</code> and <code>setsid</code>.</td></tr>
+      <tr><th scope="row">Git</th><td>Use Git 2.41 or newer for this SHA-256 repository. Check with <code>git --version</code>. <a href="https://docs.github.com/en/repositories/creating-and-managing-repositories/about-repositories#about-sha-256-repositories">GitHub repository hash formats</a>.</td></tr>
+      <tr><th scope="row">Python</th><td>Use Python 3.12 or newer with <code>venv</code> and <code>pip</code>. The installer prefers Python 3.12 when it is available.</td></tr>
+      <tr><th scope="row">Network and OS tools</th><td>Package downloads require access to PyPI and Ansible Galaxy. Install OpenSSH, <code>sshpass</code>, and <code>curl</code>. The legacy Cisco VPN playbook uses <code>sshpass</code>.</td></tr>
+    </tbody>
+  </table>
+  <p>For WSL2, open PowerShell as administrator and install Ubuntu. Open the Ubuntu terminal for the steps that follow. <a href="https://learn.microsoft.com/en-us/windows/wsl/install">Microsoft WSL installation</a>.</p>
+  <pre><code>wsl --install -d Ubuntu-24.04</code></pre>
+
+  <h2 id="install">Install from a fresh checkout</h2>
+  <p>On Ubuntu or WSL2, install Git before cloning.</p>
+  <pre><code>sudo apt-get update
+sudo apt-get install -y git
+git --version</code></pre>
+  <p>On Fedora or RHEL-family Linux, use <code>sudo dnf install git</code>. On macOS, install <a href="https://brew.sh/">Homebrew</a> and use <code>brew install git</code>. Ensure Homebrew's Git is first on your <code>PATH</code> if the system Git is older.</p>
+  <pre><code>git clone https://github.com/vinayrk79-ctrl/lab_ansible.git
+cd lab_ansible
+bash onboarding/setup.sh --system-packages
+source .venv/bin/activate</code></pre>
+  <p><code>--system-packages</code> runs the controller OS package manager. Setup installs the pinned Python packages into <code>.venv/</code> and installs any additional network collections into <code>.ansible/collections/</code>. Use <code>bash onboarding/setup.sh</code> when those OS prerequisites are installed. Use <code>LAB_ANSIBLE_SETUP_PYTHON=/path/to/python3.12 bash onboarding/setup.sh</code> to select an interpreter when creating the virtual environment.</p>
+  <p>The manifests are <a href="../onboarding/requirements.txt"><code>onboarding/requirements.txt</code></a> and <a href="../onboarding/collections.yml"><code>onboarding/collections.yml</code></a>. They include Cisco, Dell OS10, Fortinet, and Juniper support, plus libraries for SSH, NETCONF, parsing, and reports.</p>
+
+  <h2 id="verify">Verify the controller</h2>
+  <p>Setup runs a dependency check, a local Ansible play, and an offline lookup against a sample firewall config. You can rerun the checks after installation.</p>
+  <pre><code>source .venv/bin/activate
+bash onboarding/setup.sh --check
+./lab_auto_hub.sh inventory
+./lab_auto_hub.sh smoke
+./lab_auto_hub.sh demo</code></pre>
+  <p>Expect <code>Lab controller is ready.</code> from the smoke test and an address object named <code>LAB_WEB</code> from the demo. The inventory command shows six example devices. The default inventory is localhost. The example devices use documentation IP addresses.</p>
+
+  <h2 id="live-lab">Connect to your lab devices</h2>
+  <h3>Inventory and SSH</h3>
+  <pre><code>cp -n global_inventory/dc_inventory_tree.yaml global_inventory/inventory.local.yml
+ansible-inventory -i global_inventory/inventory.local.yml --graph</code></pre>
+  <p>Replace the example IP addresses in <code>inventory.local.yml</code> with addresses for your emulators, remove any unused devices, and choose the device's Ansible platform and connection. Confirm the SSH host key against your emulator before accepting it. For an older emulator that needs legacy SSH algorithms, adapt the per-host <a href="../onboarding/ssh_config.example"><code>onboarding/ssh_config.example</code></a> to that device. Juniper NETCONF workflows also require NETCONF enabled on the emulator.</p>
+  <h3>Credentials and Vault</h3>
+  <p>For a live playbook that uses Ansible's prompts, pass <code>--ask-pass</code> and, if it needs an enable password, <code>--ask-become-pass</code>. For repeated runs, use an encrypted group variable file with the name of the inventory group. This example creates a vault for <code>LAB_A</code>.</p>
+  <pre><code>mkdir -p global_inventory/group_vars
+ansible-vault create --ask-vault-pass global_inventory/group_vars/LAB_A.yml</code></pre>
+  <p>Use your lab values for the keys shown in <a href="../model_group_vars/site.yml.example"><code>model_group_vars/site.yml.example</code></a>. For the <code>LAB_E</code> collector, use <a href="../model_group_vars/lab_e.yml.example"><code>model_group_vars/lab_e.yml.example</code></a> and the emulator inventory aliases. For an existing vault, use <code>ansible-vault edit</code>. Pass <code>--ask-vault-pass</code> or <code>--vault-password-file</code> when running playbooks that load the vault.</p>
+  <p>The backup collector reads the Vault password from a local <code>.ansible_vault-pass</code> or from the file you point to with <code>LAB_ANSIBLE_VAULT_PASSWORD_FILE</code>. Keep that password file readable only by your user with <code>chmod 600</code>. The Git ignore rules cover the local inventory, vaults, warehouse, and logs.</p>
+  <p>To create the password file for the collector, enter the same password you used to encrypt the lab variables. This command preserves an existing password file.</p>
+  <pre><code>(
+  umask 077
+  set -o noclobber
+  IFS= read -r -s -p 'Lab Vault password: ' lab_vault_input
+  printf '\n'
+  if [ -n "$lab_vault_input" ]; then
+    printf '%s\n' "$lab_vault_input" &gt; .ansible_vault-pass
+  fi
+)</code></pre>
+  <h3>Run the collector</h3>
+  <p>On Linux or WSL2, list the supported collector stages. When your lab inventory and Vault are ready, run a single stage on one emulator first.</p>
+  <pre><code>bash global_scripts/option_6_backup_hub/collector/run_onelogin.sh --list
+bash global_scripts/option_6_backup_hub/collector/run_onelogin.sh \
+  --inv global_inventory/inventory.local.yml --chunks asa --limit lab-asa-01</code></pre>
+  <p>Use the matching stage and host alias from your inventory. The collector creates its warehouse in <code>data_warehouse/</code> and writes logs to <code>harvest_logs/</code>. The offline demo uses the synthetic configs under <code>examples/configs/</code>.</p>
+
+  <h2 id="troubleshooting">Troubleshooting</h2>
+  <table>
+    <thead><tr><th scope="col">Symptom</th><th scope="col">Check</th></tr></thead>
+    <tbody>
+      <tr><th scope="row">Git reports a hash mismatch</th><td>Use Git 2.41 or newer and clone into a fresh directory. A clone adopts the remote's SHA-256 object format.</td></tr>
+      <tr><th scope="row"><code>ansible</code> is missing</th><td>Run <code>source .venv/bin/activate</code> from the repository root in each new terminal.</td></tr>
+      <tr><th scope="row">Virtual environment creation fails</th><td>Install the selected Python's venv support. On Ubuntu the OS installer includes <code>python3-venv</code>. Choose a side-by-side Python 3.12 or newer if the distro's default is older.</td></tr>
+      <tr><th scope="row">A collection fails to load</th><td>Run the installer again from the lab. <code>ansible-galaxy collection list</code> shows collections in the checkout's <code>.ansible/collections</code> and those bundled with Ansible in <code>.venv</code>.</td></tr>
+      <tr><th scope="row">Vault password is missing</th><td>Use the same lab Vault password that encrypted that group file. Supply the password with the prompt or a local password file.</td></tr>
+      <tr><th scope="row">An emulator drops SSH</th><td>Confirm the emulator address, route, SSH port, and host key from the controller. Check its allowed algorithms before applying any legacy options.</td></tr>
+    </tbody>
+  </table>
+  <h2 id="reference">File reference</h2>
+  <ul>
+    <li><code>ansible.cfg</code> sets the default localhost inventory, collection paths, and search paths for lab plugins.</li>
+    <li><code>global_inventory/dc_inventory_tree.yaml</code> shows site groups, vendor groups, and connection variables. Add your own hosts to the local inventory copy.</li>
+    <li><code>lab_auto_hub.sh</code> lists shortcuts for the smoke test, inventory, offline demo, and live MAC trace.</li>
+    <li><code>global_scripts/</code> holds the collectors, parsers, and playbooks. Place lab device backups in the local warehouse through the collector.</li>
+  </ul>
+</main>
+</body>
+</html>

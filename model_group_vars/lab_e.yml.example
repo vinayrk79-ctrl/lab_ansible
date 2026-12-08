@@ -1,0 +1,4 @@
+---
+# Add device entries inside an ignored Ansible Vault for the lab.
+# Each entry uses the lab inventory alias and the keys user, pass, and enable.
+lab_e_creds: {}

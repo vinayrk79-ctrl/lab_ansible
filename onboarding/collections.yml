@@ -14,9 +14,13 @@ collections:
     version: "==7.0.0"
   - name: cisco.nxos
     version: "==11.2.0"
+  - name: dellemc.os10
+    version: "==1.2.7"
   - name: fortinet.fortios
     version: "==2.6.0"
   - name: junipernetworks.junos
     version: "==11.1.1"
+  - name: juniper.device
+    version: "==2.0.8"
   - name: community.general
     version: "==13.4.0"

@@ -1,0 +1,8 @@
+# Apply to a specific legacy lab device only.
+# Replace both address occurrences with that emulator's address.
+Host lab-legacy-asa 192.0.2.11
+    HostName 192.0.2.11
+    StrictHostKeyChecking yes
+    HostKeyAlgorithms +ssh-rsa
+    PubkeyAcceptedAlgorithms +ssh-rsa
+    KexAlgorithms +diffie-hellman-group14-sha1

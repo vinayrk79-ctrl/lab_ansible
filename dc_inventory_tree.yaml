@@ -1,0 +1,79 @@
+---
+# Synthetic device inventory using RFC 5737 addresses.
+all:
+  vars:
+    ansible_connection: ansible.netcommon.network_cli
+  children:
+    global_dc:
+      children:
+        LAB_A:
+          children:
+            LAB_A_cisco_firewalls:
+              hosts:
+                lab-asa-01:
+                  ansible_host: 192.0.2.11
+                  ansible_network_os: cisco.asa.asa
+            LAB_A_fortinet_firewalls:
+              hosts:
+                lab-fgt-01:
+                  ansible_host: 192.0.2.12
+                  ansible_network_os: fortinet.fortios.fortios
+            LAB_A_routers:
+              hosts:
+                lab-ios-01:
+                  ansible_host: 192.0.2.14
+                  ansible_network_os: cisco.ios.ios
+            LAB_A_core_switches:
+              hosts:
+                lab-nxos-01:
+                  ansible_host: 192.0.2.15
+                  ansible_network_os: cisco.nxos.nxos
+            LAB_A_firewalls:
+              children:
+                LAB_A_cisco_firewalls: {}
+                LAB_A_fortinet_firewalls: {}
+            LAB_A_switches:
+              children:
+                LAB_A_core_switches: {}
+        LAB_B:
+          children:
+            LAB_B_juniper_firewalls:
+              hosts:
+                lab-srx-01:
+                  ansible_host: 192.0.2.13
+                  ansible_network_os: junipernetworks.junos.junos
+            LAB_B_firewalls:
+              children:
+                LAB_B_juniper_firewalls: {}
+        LAB_E:
+          children:
+            LAB_E_dell_switches:
+              hosts:
+                lab-os10-01:
+                  ansible_host: 192.0.2.16
+                  ansible_network_os: dellemc.os10.os10
+            LAB_E_switches:
+              children:
+                LAB_E_dell_switches: {}
+    global_cisco_asa:
+      children:
+        LAB_A_cisco_firewalls: {}
+    global_fortinet_firewalls:
+      children:
+        LAB_A_fortinet_firewalls: {}
+    global_cisco_ios_routers:
+      children:
+        LAB_A_routers: {}
+    global_nexus_switches:
+      children:
+        LAB_A_core_switches: {}
+    global_juniper_firewalls:
+      children:
+        LAB_B_juniper_firewalls: {}
+    global_dell_switches:
+      children:
+        LAB_E_dell_switches: {}
+    firewalls:
+      children:
+        LAB_A_firewalls: {}
+        LAB_B_firewalls: {}
